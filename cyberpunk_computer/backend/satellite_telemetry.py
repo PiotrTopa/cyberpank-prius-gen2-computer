@@ -8,7 +8,7 @@ handler (the RS485-style handlers, e.g. the DRL rule) lands here:
   new satellite needs no backend change to show its readings; the airmate
   heater satellite (``board, t, sp, th, h, fan, usb, mode, op, man, err, age,
   bfw, vin, llp, lls, btn, rst``) is one such payload.
-  Keys in ``LATCHED_KEYS`` (``rst``, the reset reason a satellite sends only in
+  Keys in ``LATCHED_KEYS`` (``rst``, ``ver``, ``llp``, ``bfw``: sent only in
   the first status of a session) are carried over from the previous telemetry
   while later statuses leave them out.
 * A non-zero integer ``btn`` in a status (button-event bitmask since the last
@@ -41,7 +41,7 @@ MAX_NESTED_JSON = 512
 # Keys of a status payload that are envelope/protocol, not readings.
 _DROP_KEYS = frozenset({"a"})
 # Sent once per session; kept in telemetry until a status carries a new value.
-LATCHED_KEYS = ("rst",)
+LATCHED_KEYS = ("rst", "ver", "llp", "bfw")   # sent once per session (airmate-sat >= 0.3)
 
 
 def _clean_value(value: Any) -> Any:
