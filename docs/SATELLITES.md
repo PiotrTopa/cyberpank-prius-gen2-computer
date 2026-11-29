@@ -441,6 +441,19 @@ BLE/Wi-Fi it implies `authenticated`. RS485 nodes are `trusted` by cabling
 (also when not in the keychain), `authenticated=false` (no handshake),
 `linked` = `online`, `address` = the id as a string.
 
+**Generic telemetry** (`backend/satellite_telemetry.py`). Every node also has
+`telemetry` (object), `telemetry_ts` (`time.time()` of the last status, 0 =
+never) and `last_ack` (`{"cmd","ok","err"?,"ts"}`). An authenticated BLE/Wi-Fi
+payload with no per-device ingress handler is handled generically:
+`{"a":"status",…}` replaces `telemetry` whole with the payload minus `a`
+(unknown keys kept; at most 48 keys, keys ≤ 32 chars, strings ≤ 128 chars,
+nested values ≤ 512 B of JSON, NaN → null), `{"a":"ack",…}` sets `last_ack`
+(a failed ack is also logged as a warning); anything else is ignored. The
+values stay when the node goes offline; clients grey them out using `online`
+and `telemetry_ts`. RS485 payloads keep going through the gateway ingress
+handlers and never reach this path. `reported_config` keeps its meaning (the
+config the satellite acknowledged); telemetry is not folded into it.
+
 ## 6. REST commands (`api/commands.py`)
 
 | command | params | effect |
@@ -452,6 +465,18 @@ BLE/Wi-Fi it implies `authenticated`. RS485 nodes are `trusted` by cabling
 | `satellite_enrol` | `transport, address, name, sat_id?, caps?` | enrol a discovered device that offered a pubkey (BLE/Wi-Fi: window must be open); RS485: just name + id (`address` = id), **no window needed** (wired, trusted by cabling) |
 | `satellite_forget` | `sat_id` | remove from keychain, disconnect (a valid cert can bring it back) |
 | `satellite_revoke` | `sat_id` | revoke fp, disconnect; on a node without `fp` (auth none, RS485) it is a no-op error `"nothing to revoke"` |
+
+| `airmate_set` | `sat_id` (300–499), `mode?` (`auto\|off\|manual`), `setpoint?` (alias `sp`, −5..40 °C, rounded to 0.1), `th?`, `usb?`, `heat?` (0–100) + `fan?` (manual only, both required) | airmate heater satellite: `auto` → `{"a":"auto"[,"sp"]}`; `off` → `{"a":"local"}` then `{"a":"set","th":false}`; `manual` → `{"a":"manual","heat","fan"}`; no mode → `{"a":"set"}` with any of `sp`/`th`/`usb`; with a mode, `usb` (and for off/manual a set-point) follows as one extra `set`. `th` with a mode is refused |
+| `airmate_display` | `sat_id`, `text?` (≤ 4 printable ASCII), `bright?` (1–8) | `{"a":"display",…}`, at least one key |
+| `airmate_local` / `airmate_status` / `airmate_ping` | `sat_id` | `{"a":"local"}` / `{"a":"status"}` / `{"a":"ping"}` |
+
+The `airmate_*` commands queue `EnqueueSatelliteCommandAction`s at priority 30
+(a multi-payload command is a `BatchAction` whose jobs the satellite middleware
+queues in order). They never use `desired_config`: that is re-pushed on every
+reconnect and would overwrite changes made with the heater's own buttons. The
+satellite validates again; the result shows in `telemetry` and `last_ack`.
+Protocol: github.com/PiotrTopa/prius-airmate-satellite. Bench recipe:
+[bench-ble.md](bench-ble.md).
 
 All five registry commands map to one `SatelliteRegistryCommandAction(op, params)`
 routed by the backend middleware; results land in `satellites.last_command`.

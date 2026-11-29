@@ -503,6 +503,152 @@ def _build_satellite_revoke(params: Dict[str, Any]) -> Action:
     return _registry_cmd("revoke", {"sat_id": _sat_id(params)})
 
 
+# ── airmate heater satellite (github.com/PiotrTopa/prius-airmate-satellite) ──
+# Typed commands mapped onto the satellite's NDJSON payloads. They go through
+# the normal satellite queue (EnqueueSatelliteCommandAction; BLE/Wi-Fi jobs wait
+# for an authenticated link). The firmware validates again and answers with a
+# status + ack (SatelliteNode.telemetry / last_ack). Deliberately NOT stored in
+# desired_config: that is re-pushed on every reconnect and would overwrite
+# changes made with the board's own buttons (prius-airmate-satellite
+# docs/car-integration.md).
+
+AIRMATE_SP_MIN = -5.0
+AIRMATE_SP_MAX = 40.0
+AIRMATE_PRIORITY = 30
+AIRMATE_MODES = ("auto", "off", "manual")
+
+
+def _airmate_sat_id(params: Dict[str, Any]) -> int:
+    """Airmate satellites are BLE (300..399) or Wi-Fi (400..499) nodes."""
+    return _as_int(_require(params, "sat_id"), "sat_id", 300, 499)
+
+
+def _airmate_setpoint(params: Dict[str, Any]) -> Any:
+    """``setpoint`` (alias ``sp``) in C, -5..40, rounded to 0.1; None if absent."""
+    raw = params.get("setpoint", params.get("sp"))
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise CommandError("parameter 'setpoint' must be a number")
+    return round(_as_float(raw, "setpoint", AIRMATE_SP_MIN, AIRMATE_SP_MAX), 1)
+
+
+def _opt_bool(params: Dict[str, Any], key: str) -> Any:
+    raw = params.get(key)
+    return None if raw is None else _as_bool(raw, key)
+
+
+def airmate_payloads(params: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Validate ``airmate_set`` params and return the satellite payloads in order.
+
+    * ``mode: auto``   -> ``{"a":"auto"[,"sp"]}`` (leave manual, set-point,
+      thermostat on);
+    * ``mode: off``    -> ``{"a":"local"}`` then ``{"a":"set","th":false}``
+      (back to the board thermostat, switched off);
+    * ``mode: manual`` -> ``{"a":"manual","heat":0..100,"fan":bool}`` (both
+      required; the board's own safety limits still apply);
+    * no mode          -> ``{"a":"set"}`` with any of ``sp``/``th``/``usb``.
+
+    With a mode, ``usb`` (and for ``off``/``manual`` a set-point) follow as one
+    extra ``set``. Raises CommandError on bad input.
+    """
+    mode = params.get("mode")
+    sp = _airmate_setpoint(params)
+    th = _opt_bool(params, "th")
+    usb = _opt_bool(params, "usb")
+    if mode in (None, ""):
+        if params.get("heat") is not None or params.get("fan") is not None:
+            raise CommandError("'heat'/'fan' need mode 'manual'")
+        body: Dict[str, Any] = {"a": "set"}
+        if sp is not None:
+            body["sp"] = sp
+        if th is not None:
+            body["th"] = th
+        if usb is not None:
+            body["usb"] = usb
+        if len(body) == 1:
+            raise CommandError("nothing to set: give mode, setpoint, th or usb")
+        return [body]
+
+    mode = str(mode).strip().lower()
+    if mode not in AIRMATE_MODES:
+        raise CommandError("parameter 'mode' must be one of auto, off, manual")
+    if th is not None:
+        raise CommandError("'th' cannot be combined with 'mode' (mode sets the thermostat)")
+    out: List[Dict[str, Any]] = []
+    extra: Dict[str, Any] = {"a": "set"}
+    if mode == "auto":
+        if params.get("heat") is not None or params.get("fan") is not None:
+            raise CommandError("'heat'/'fan' need mode 'manual'")
+        body = {"a": "auto"}
+        if sp is not None:
+            body["sp"] = sp
+        out.append(body)
+    elif mode == "off":
+        if params.get("heat") is not None or params.get("fan") is not None:
+            raise CommandError("'heat'/'fan' need mode 'manual'")
+        out.append({"a": "local"})
+        extra["th"] = False
+        if sp is not None:
+            extra["sp"] = sp
+    else:  # manual
+        heat = params.get("heat")
+        fan = params.get("fan")
+        if heat is None or fan is None:
+            raise CommandError("mode 'manual' needs both 'heat' (0..100) and 'fan' (bool)")
+        if isinstance(heat, bool) or (isinstance(heat, float) and not heat.is_integer()):
+            raise CommandError("parameter 'heat' must be an integer")
+        out.append({"a": "manual", "heat": _as_int(heat, "heat", 0, 100),
+                    "fan": _as_bool(fan, "fan")})
+        if sp is not None:
+            extra["sp"] = sp
+    if usb is not None:
+        extra["usb"] = usb
+    if len(extra) > 1:
+        out.append(extra)
+    return out
+
+
+def _airmate_enqueue(sat_id: int, payloads: List[Dict[str, Any]]) -> Action:
+    from ..state.actions import EnqueueSatelliteCommandAction
+    acts = [EnqueueSatelliteCommandAction(sat_id, p, priority=AIRMATE_PRIORITY,
+                                          name=f"airmate:{p['a']}", source=ActionSource.UI)
+            for p in payloads]
+    if len(acts) == 1:
+        return acts[0]
+    # Same queue, same priority -> sent in this order (FIFO within priority).
+    return BatchAction(acts, source=ActionSource.UI)
+
+
+def _build_airmate_set(params: Dict[str, Any]) -> Action:
+    sat_id = _airmate_sat_id(params)
+    return _airmate_enqueue(sat_id, airmate_payloads(params))
+
+
+def _build_airmate_display(params: Dict[str, Any]) -> Action:
+    sat_id = _airmate_sat_id(params)
+    body: Dict[str, Any] = {"a": "display"}
+    text = params.get("text")
+    if text is not None:
+        if not isinstance(text, str) or len(text) > 4 or not all(32 <= ord(c) < 127 for c in text):
+            raise CommandError("parameter 'text' must be at most 4 printable ASCII characters")
+        body["text"] = text
+    bright = params.get("bright")
+    if bright is not None:
+        if isinstance(bright, bool):
+            raise CommandError("parameter 'bright' must be an integer")
+        body["bright"] = _as_int(bright, "bright", 1, 8)
+    if len(body) == 1:
+        raise CommandError("nothing to set: give 'text' and/or 'bright'")
+    return _airmate_enqueue(sat_id, [body])
+
+
+def _airmate_simple(a: str) -> CommandBuilder:
+    def build(params: Dict[str, Any]) -> Action:
+        return _airmate_enqueue(_airmate_sat_id(params), [{"a": a}])
+    return build
+
+
 # name -> (builder, description, params-doc)
 COMMANDS: Dict[str, Dict[str, Any]] = {
     "set_volume": {
@@ -886,6 +1032,48 @@ COMMANDS: Dict[str, Dict[str, Any]] = {
         "description": "Remove a satellite from the keychain and drop its link "
                        "(a valid certificate can bring it back; use revoke to ban).",
         "params": {"sat_id": "int"},
+    },
+    "airmate_set": {
+        "builder": _build_airmate_set,
+        "description": (
+            "Airmate heater satellite: operating mode, set-point, thermostat, USB, "
+            "manual heater. mode=auto -> {a:auto[,sp]} (leave manual, set-point, "
+            "thermostat on); mode=off -> {a:local} + {a:set,th:false}; mode=manual "
+            "-> {a:manual,heat,fan} (board safety limits still apply); no mode -> "
+            "{a:set} with any of setpoint/th/usb. usb with a mode follows as one "
+            "extra set. Result in satellites.nodes[sat_id].telemetry / last_ack."
+        ),
+        "params": {
+            "sat_id": "int 300..499 (the heater's BLE/Wi-Fi id)",
+            "mode": "auto | off | manual (optional)",
+            "setpoint": "float -5..40 C, rounded to 0.1 (optional; alias 'sp')",
+            "th": "bool thermostat (optional; not with mode)",
+            "usb": "bool USB output (optional)",
+            "heat": "int 0..100 heater duty % (mode manual only, required there)",
+            "fan": "bool PTC fan (mode manual only, required there)",
+        },
+    },
+    "airmate_display": {
+        "builder": _build_airmate_display,
+        "description": "Airmate heater satellite: board display text and/or brightness.",
+        "params": {"sat_id": "int 300..499", "text": "string, at most 4 printable ASCII chars (optional)",
+                   "bright": "int 1..8 (optional; at least one of text/bright)"},
+    },
+    "airmate_local": {
+        "builder": _airmate_simple("local"),
+        "description": "Airmate heater satellite: leave manual mode (board thermostat in charge, "
+                       "thermostat on/off unchanged).",
+        "params": {"sat_id": "int 300..499"},
+    },
+    "airmate_status": {
+        "builder": _airmate_simple("status"),
+        "description": "Airmate heater satellite: ask for a fresh status now.",
+        "params": {"sat_id": "int 300..499"},
+    },
+    "airmate_ping": {
+        "builder": _airmate_simple("ping"),
+        "description": "Airmate heater satellite: ping (answered with pong; refreshes last_seen).",
+        "params": {"sat_id": "int 300..499"},
     },
     "satellite_revoke": {
         "builder": _build_satellite_revoke,

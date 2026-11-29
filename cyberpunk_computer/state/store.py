@@ -1359,6 +1359,11 @@ class Store:
                 kwargs["fp"] = None
             if getattr(action, "caps", None) is not None:
                 kwargs["caps"] = tuple(str(c) for c in action.caps)
+            if getattr(action, "telemetry", None) is not None:
+                kwargs["telemetry"] = dict(action.telemetry)
+                kwargs["telemetry_ts"] = now
+            if getattr(action, "ack", None) is not None:
+                kwargs["last_ack"] = {**dict(action.ack), "ts": now}
             nodes[action.device_id] = replace(node, **kwargs)
             self._state = replace(
                 self._state,

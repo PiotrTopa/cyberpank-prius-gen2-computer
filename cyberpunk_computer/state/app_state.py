@@ -967,6 +967,15 @@ class SatelliteNode:
     linked: bool = False              # link/session up right now
     rssi: Optional[int] = None
     caps: tuple = ()                  # capability strings (serialized as a list)
+    # Generic satellite telemetry (BLE/Wi-Fi ``status`` payloads, transport-
+    # agnostic; docs/SATELLITES.md §5). ``telemetry`` is the last status
+    # payload without its ``a`` key (replaced whole on every status);
+    # ``telemetry_ts`` = time.time() it arrived (0 = never). Kept when the node
+    # goes offline: clients grey it out using ``online`` + ``telemetry_ts``.
+    telemetry: Mapping = field(default_factory=dict)
+    telemetry_ts: float = 0.0
+    # Last command acknowledgement from the satellite: {"cmd", "ok", "err"?, "ts"}.
+    last_ack: Mapping = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -1561,14 +1561,19 @@ class BackendService:
             poll_devices = ()
 
         # BLE/Wi-Fi satellite payloads reach the same per-device handlers the
-        # gateway ingress uses for RS485 satellites (when one is registered).
+        # gateway ingress uses for RS485 satellites (when one is registered);
+        # otherwise the generic telemetry path stores ``status`` payloads in
+        # SatelliteNode.telemetry and ``ack``s in last_ack (any BLE/Wi-Fi
+        # satellite, e.g. the airmate heater). RS485 traffic never comes here.
+        from .satellite_telemetry import satellite_message_actions
+
         def _on_message(sat_id: int, payload: dict) -> None:
             handlers = getattr(twin.ingress, "_satellite_handlers", {}) or {}
             handler = handlers.get(sat_id)
             if handler is None:
-                logger.debug("Satellite %d message (no handler): %s", sat_id, payload)
-                return
-            actions = handler(payload) or []
+                actions = satellite_message_actions(sat_id, payload)
+            else:
+                actions = handler(payload) or []
             for a in actions:
                 store.dispatch(a)
 
@@ -1641,7 +1646,14 @@ class BackendService:
         # transport queue) and operator registry commands into the registry.
         def _satellite_middleware(action, _store) -> None:
             kind = type(action).__name__
-            if kind == "EnqueueSatelliteCommandAction":
+            if kind == "BatchAction":
+                # Multi-payload commands (airmate_set mode=off: local + set):
+                # queued in order, so they reach the satellite in order.
+                for sub in getattr(action, "actions", None) or ():
+                    if type(sub).__name__ == "EnqueueSatelliteCommandAction":
+                        registry.send(sub.device_id, sub.payload,
+                                      priority=sub.priority, name=sub.name)
+            elif kind == "EnqueueSatelliteCommandAction":
                 registry.send(action.device_id, action.payload,
                               priority=action.priority, name=action.name)
             elif kind == "SatelliteRegistryCommandAction":

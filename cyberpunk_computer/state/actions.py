@@ -1861,6 +1861,9 @@ class UpdateSatelliteNodeAction(Action):
     bumps ``boot_id`` and clears ``config_synced`` in the reducer, which the
     config-sync supervisor uses to re-push persisted options after a satellite
     restart.
+
+    ``telemetry`` (dict) replaces the node's telemetry and stamps
+    ``telemetry_ts``; ``ack`` (dict) is stored as ``last_ack`` with a ``ts``.
     """
     def __init__(
         self,
@@ -1882,6 +1885,8 @@ class UpdateSatelliteNodeAction(Action):
         rssi: Optional[int] = None,
         caps: Optional[List[str]] = None,
         clear_fp: bool = False,
+        telemetry: Optional[dict] = None,
+        ack: Optional[dict] = None,
     ):
         super().__init__(ActionType.UPDATE_SATELLITE_NODE, source)
         self.device_id = device_id
@@ -1902,6 +1907,10 @@ class UpdateSatelliteNodeAction(Action):
         self.rssi = rssi
         self.caps = caps
         self.clear_fp = clear_fp
+        # Generic telemetry: replaces SatelliteNode.telemetry whole and stamps
+        # telemetry_ts; ``ack`` becomes SatelliteNode.last_ack (+ "ts").
+        self.telemetry = telemetry
+        self.ack = ack
 
 
 class SetSatelliteQueueAction(Action):
