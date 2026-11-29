@@ -67,6 +67,12 @@ class BleTransport(SatelliteTransport):
     """
 
     name = TRANSPORT_BLE
+    # Application keep-alive: the registry pings authenticated BLE links this
+    # often. The radio link can outlive the car software (bled/backend down,
+    # BlueZ still connected), so satellites that must fail safe (e.g. the
+    # airmate heater: no car message for 15 s -> stop heating) need traffic
+    # that only a living backend produces.
+    keepalive_s = 5.0
 
     def __init__(self, socket_path: str = DEFAULT_SOCKET, *,
                  scan_seconds: int = SCAN_SECONDS,

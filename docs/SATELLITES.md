@@ -633,3 +633,14 @@ python3 scripts/sat_wifi_sim.py --blob $K/garage.json --dial 127.0.0.1:8788 --no
 | Rotating BLE addresses (privacy) not supported. | — |
 | No reference Wi-Fi satellite firmware (only `scripts/sat_wifi_sim.py`); no ESP32-C3 / RP2040 firmware (Ed25519 via monocypher or mbedtls). | Write and bench one against the backend. |
 | Satellite screens on the MFD. | — |
+
+
+### BLE keep-alive (application level)
+
+The registry sends `{"a":"ping"}` to every authenticated BLE satellite every 5 s
+(`BleTransport.keepalive_s`). The radio link can survive the car software
+(BlueZ keeps the connection when prius-bled or the backend dies), so a
+satellite that must fail safe cannot rely on the radio disconnect alone. The
+airmate heater satellite treats 15 s without any car message as a lost link:
+it stops heating, runs the fan 60 s, and drops the link so it reconnects and
+re-authenticates once the car software is back (bench-verified 2026-11-29).
