@@ -479,7 +479,7 @@ def test_service_wiring_preserves_rs485_path(kc):
     svc = BackendService(BackendConfig(
         satellite_transports=("rs485", "wifi"), satellite_keychain_dir=kc.directory,
         satellite_wifi_bind="127.0.0.1", satellite_wifi_udp_port=0,
-        satellite_wifi_tcp_port=0))
+        satellite_wifi_tcp_port=0, drl_enabled=False))   # DRL rule: test_drl_control.py
     rules = []
     port = FakeOutputPort()
     store = Store()
