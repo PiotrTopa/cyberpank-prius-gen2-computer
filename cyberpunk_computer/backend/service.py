@@ -318,6 +318,10 @@ class BackendConfig:
     satellite_retry_s: float = 5.0
     # Mark a satellite twin node offline after this long without traffic.
     satellite_offline_after_s: float = 15.0
+    # DRL on the light satellite (106): relay on iff gear != PARK and no other
+    # exterior lamp is on (state/rules/drl_control.py). Env BACKEND_DRL_*.
+    drl_enabled: bool = True
+    drl_relay_ch: int = 1
     # Periodic key-off sensor wake: every interval, power the rail and let the
     # listed satellites report (their traffic refreshes the twin). 0 disables.
     # Example: interval=300 + devices=(107,) reads the light sensor every 5 min.
@@ -1615,6 +1619,22 @@ class BackendService:
             retry_s=cfg.satellite_retry_s,
             set_gateway=_set_gateway,
         ))
+
+        # DRL: relay on satellite 106 follows gear + lamp state; the satellite's
+        # 5 s STATUS feeds the reported relay state back (desired-vs-reported).
+        if cfg.drl_enabled:
+            from ..state.rules.drl_control import DrlControlRule, DRL_DEVICE_ID
+            from ..state.actions import EnqueueSatelliteCommandAction, ActionSource
+
+            def _drl_send(payload: dict) -> None:
+                store.dispatch(EnqueueSatelliteCommandAction(
+                    DRL_DEVICE_ID, payload, priority=20, name="drl",
+                    source=ActionSource.UI))
+
+            drl_rule = DrlControlRule(send=_drl_send, relay_ch=cfg.drl_relay_ch)
+            twin.rules_engine.register(drl_rule)
+            twin.ingress.register_satellite_handler(DRL_DEVICE_ID, drl_rule.on_satellite)
+            logger.info("DRL control on (satellite %d relay ch%d)", DRL_DEVICE_ID, cfg.drl_relay_ch)
 
         # Route EnqueueSatelliteCommandAction (API/events) into the registry
         # (RS485 ids -> the rail queue exactly as before; BLE/Wi-Fi ids -> their

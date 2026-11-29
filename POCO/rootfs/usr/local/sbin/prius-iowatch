@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""prius-iowatch - detect a stuck disk write path and recover the phone.
+
+Incident class (2026-11-20, 2026-11-24, 2026-11-27): every write to the root
+filesystem (ext4 on loop0p2 -> sda21, UFS) stops completing. The kernel, the
+network and everything that lives in RAM keep running, so neither the hardware
+watchdog (systemd still pets it) nor the powerbox wake ladder (the backend
+still sends heartbeats) notices. Processes pile up in D state, ssh logins and
+finally the backend block, and the phone stays half dead for hours.
+
+This daemon runs entirely from RAM (mlockall, no exec, no disk read after
+start) and watches three independent signs of a stuck write path:
+
+  probe      a helper thread rewrites + fsyncs one small file on the root fs
+             every PROBE_INTERVAL s; stuck = no completion for STUCK_S;
+  block      /sys/block/<dev>/stat: requests in flight while the completed
+             counters do not move for STUCK_S (loop0 and its backing disk);
+  writeback  /proc/meminfo Writeback > 0 the whole time while
+             /proc/vmstat nr_written does not move for STUCK_S.
+
+When any of them fires (and the uptime is past MIN_UPTIME_S) it
+
+  1. dumps diagnostics into the kernel log: the reason, the block and UFS
+     state, then SysRq-w (stacks of all blocked tasks) and SysRq-l. The
+     kernel log and the journal are shipped from RAM (fleet-logs -> Loki), so
+     the evidence survives the reboot;
+  2. waits DIAG_HOLD_S for the shipper, checks that the path is still stuck;
+  3. reboots with SysRq-b (immediate, no sync: a sync would hang as well);
+  4. if it is somehow still alive RESCUE_AFTER_S later, asks the powerbox for
+     the 12 s power-button press straight over its tty.
+
+Environment (unit file): IOWATCH_ACTION=reboot|log (log = diagnose only),
+IOWATCH_STUCK_S, IOWATCH_PROBE_INTERVAL, IOWATCH_PROBE_FILE, IOWATCH_DEVS,
+IOWATCH_MIN_UPTIME_S, IOWATCH_DIAG_HOLD_S, IOWATCH_POWERBOX_TTY.
+"""
+import ctypes
+import errno
+import glob
+import os
+import sys
+import threading
+import time
+
+ACTION = os.environ.get("IOWATCH_ACTION", "reboot")
+STUCK_S = float(os.environ.get("IOWATCH_STUCK_S", "120"))
+PROBE_INTERVAL = float(os.environ.get("IOWATCH_PROBE_INTERVAL", "30"))
+PROBE_FILE = os.environ.get("IOWATCH_PROBE_FILE", "/var/lib/prius/iowatch.probe")
+DEVS = os.environ.get("IOWATCH_DEVS", "loop0 sda").split()
+MIN_UPTIME_S = float(os.environ.get("IOWATCH_MIN_UPTIME_S", "300"))
+DIAG_HOLD_S = float(os.environ.get("IOWATCH_DIAG_HOLD_S", "20"))
+RESCUE_AFTER_S = 15.0
+TICK_S = 5.0
+POWERBOX_TTY = os.environ.get(
+    "IOWATCH_POWERBOX_TTY",
+    "/dev/serial/by-id/usb-MicroPython_Board_in_FS_mode_503359277a7c699f-if00")
+POWERBOX_PRESS = b'{"id":0,"d":{"a":"button","poco":1,"ms":12000}}\n'
+UFS_GLOB = "/sys/bus/platform/drivers/ufshcd-qcom/*.ufshc"
+UFS_ATTRS = ("auto_hibern8", "clkgate_enable", "clkgate_delay_ms", "clkscale_enable",
+             "rpm_lvl", "spm_lvl", "power/runtime_status", "power/runtime_active_time",
+             "power/runtime_suspended_time", "power_info/link_state",
+             "power_info/dev_pm", "power_info/lane", "power_info/gear")
+TAG = "prius-iowatch: "
+
+
+def read(path, limit=4096):
+    """Read a proc/sysfs file without touching the disk; '' on any error."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        return "<%s>" % errno.errorcode.get(e.errno, e.errno)
+    try:
+        return os.read(fd, limit).decode("ascii", "replace").strip()
+    except OSError as e:
+        return "<%s>" % errno.errorcode.get(e.errno, e.errno)
+    finally:
+        os.close(fd)
+
+
+def kmsg(text):
+    """One line into the kernel log (-> Loki job=kmsg) and onto stdout (journal)."""
+    for line in text.splitlines() or [""]:
+        for i in range(0, max(len(line), 1), 900):
+            chunk = TAG + line[i:i + 900]
+            try:
+                fd = os.open("/dev/kmsg", os.O_WRONLY)
+                try:
+                    os.write(fd, ("<4>" + chunk + "\n").encode())
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            try:
+                sys.stdout.write(chunk + "\n")
+                sys.stdout.flush()
+            except OSError:
+                pass
+
+
+def sysrq(key):
+    try:
+        fd = os.open("/proc/sysrq-trigger", os.O_WRONLY)
+        try:
+            os.write(fd, key.encode())
+        finally:
+            os.close(fd)
+        return True
+    except OSError as e:
+        kmsg("sysrq-%s failed: %s" % (key, e))
+        return False
+
+
+def uptime():
+    try:
+        return float(read("/proc/uptime").split()[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
+class Probe(threading.Thread):
+    """Rewrite + fsync a small file; the main loop reads how long it has been busy."""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="iowatch-probe")
+        self.busy_since = None      # monotonic start of the write in progress
+        self.last_ok = time.monotonic()
+        self.last_ms = 0.0
+        self.error = ""
+
+    def run(self):
+        fd = None
+        payload = b"prius-iowatch probe\n".ljust(64)
+        while True:
+            t0 = time.monotonic()
+            self.busy_since = t0
+            try:
+                if fd is None:
+                    os.makedirs(os.path.dirname(PROBE_FILE), exist_ok=True)
+                    fd = os.open(PROBE_FILE, os.O_WRONLY | os.O_CREAT, 0o600)
+                os.pwrite(fd, payload, 0)
+                os.fsync(fd)
+                self.error = ""
+            except OSError as e:
+                self.error = str(e)     # read-only fs etc.: not a hang
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = None
+            t1 = time.monotonic()
+            self.last_ms = (t1 - t0) * 1000.0
+            self.last_ok = t1
+            self.busy_since = None
+            time.sleep(PROBE_INTERVAL)
+
+    def stuck_for(self, now):
+        b = self.busy_since
+        return (now - b) if b is not None else 0.0
+
+
+class BlockDev:
+    """inflight > 0 and no completed request for a while."""
+
+    def __init__(self, name):
+        self.name = name
+        self.path = "/sys/block/%s/stat" % name
+        self.done = None
+        self.since = None           # monotonic time the stall began
+
+    def sample(self, now):
+        f = read(self.path).split()
+        if len(f) < 11 or not f[0].isdigit():
+            self.since = None
+            return 0.0
+        # completed reads, writes, discards, flushes; field 8 = in flight
+        done = (f[0], f[4], f[11] if len(f) > 11 else "", f[15] if len(f) > 15 else "")
+        inflight = int(f[8])
+        if inflight > 0 and done == self.done:
+            if self.since is None:
+                self.since = now
+        else:
+            self.since = None
+        self.done = done
+        return (now - self.since) if self.since is not None else 0.0
+
+
+class Writeback:
+    """Pages under writeback the whole time, none written."""
+
+    def __init__(self):
+        self.written = None
+        self.since = None
+
+    @staticmethod
+    def _field(text, key):
+        for line in text.splitlines():
+            if line.startswith(key):
+                parts = line.split()
+                if len(parts) > 1 and parts[1].isdigit():
+                    return int(parts[1])
+        return 0
+
+    def sample(self, now):
+        wb = self._field(read("/proc/meminfo", 8192), "Writeback:")
+        written = self._field(read("/proc/vmstat", 16384), "nr_written ")
+        if wb > 0 and written == self.written:
+            if self.since is None:
+                self.since = now
+        else:
+            self.since = None
+        self.written = written
+        return (now - self.since) if self.since is not None else 0.0
+
+
+def diagnostics(reason):
+    kmsg("WRITE PATH STUCK: %s (uptime %.0f s, action=%s)" % (reason, uptime(), ACTION))
+    kmsg("loadavg " + read("/proc/loadavg"))
+    kmsg("psi io " + read("/proc/pressure/io").replace("\n", " | "))
+    mem = read("/proc/meminfo", 8192)
+    kmsg("meminfo " + " ".join(l.replace(" ", "") for l in mem.splitlines()
+                               if l.startswith(("MemAvailable", "Dirty", "Writeback"))))
+    for dev in DEVS:
+        base = "/sys/block/%s/" % dev
+        kmsg("%s stat [%s] inflight [%s] sched [%s]" % (
+            dev, " ".join(read(base + "stat").split()),
+            " ".join(read(base + "inflight").split()), read(base + "queue/scheduler")))
+        if os.path.exists(base + "device/state"):
+            kmsg("%s scsi state=%s timeout=%s iorequest=%s iodone=%s ioerr=%s iotmo=%s" % (
+                dev, read(base + "device/state"), read(base + "device/timeout"),
+                read(base + "device/iorequest_cnt"), read(base + "device/iodone_cnt"),
+                read(base + "device/ioerr_cnt"), read(base + "device/iotmo_cnt")))
+        dbg = "/sys/kernel/debug/block/%s/" % dev
+        for name in ("state", "requeue_list"):
+            v = read(dbg + name)
+            if not v.startswith("<"):
+                kmsg("%s debugfs %s: %s" % (dev, name, v.replace("\n", " | ")))
+        for hctx in sorted(glob.glob(dbg + "hctx*")):
+            for name in ("state", "busy", "dispatch", "dispatch_busy", "tags"):
+                v = read(hctx + "/" + name, 8192)
+                if v and not v.startswith("<"):
+                    kmsg("%s %s %s: %s" % (dev, os.path.basename(hctx), name,
+                                           v.replace("\n", " | ")))
+    for ufs in glob.glob(UFS_GLOB):
+        kmsg("ufs %s: %s" % (os.path.basename(ufs), " ".join(
+            "%s=%s" % (a.split("/")[-1], read(ufs + "/" + a)) for a in UFS_ATTRS)))
+    host = "/sys/kernel/debug/ufshcd/"
+    for d in glob.glob(host + "*"):
+        for name in ("stats", "saved_err", "saved_uic_err", "exception_event_mask"):
+            v = read(d + "/" + name, 8192)
+            if v and not v.startswith("<"):
+                kmsg("ufshcd debugfs %s: %s" % (name, v.replace("\n", " | ")))
+    kmsg("interrupts ufshcd: " + " ".join(
+        " ".join(l.split()) for l in read("/proc/interrupts", 65536).splitlines()
+        if "ufshcd" in l))
+    kmsg("SysRq-w (blocked tasks) follows")
+    sysrq("w")
+    time.sleep(1.0)
+    kmsg("SysRq-l (active CPUs) follows")
+    sysrq("l")
+
+
+def rescue_press():
+    try:
+        fd = os.open(POWERBOX_TTY, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            os.write(fd, POWERBOX_PRESS)
+        finally:
+            os.close(fd)
+        kmsg("asked the powerbox for the 12 s power-button press")
+    except OSError as e:
+        kmsg("powerbox press failed: %s" % e)
+
+
+def main():
+    # Touch everything the trigger path needs, then pin it all in RAM.
+    read("/proc/loadavg")
+    glob.glob(UFS_GLOB)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mlockall(3) != 0:       # MCL_CURRENT | MCL_FUTURE
+            print(TAG + "mlockall failed: errno %d" % ctypes.get_errno())
+    except OSError as e:
+        print(TAG + "mlockall unavailable: %s" % e)
+    probe = Probe()
+    probe.start()
+    devs = [BlockDev(d) for d in DEVS if os.path.exists("/sys/block/%s/stat" % d)]
+    wb = Writeback()
+    print(TAG + "watching probe=%s devs=%s stuck=%.0fs action=%s" % (
+        PROBE_FILE, ",".join(d.name for d in devs), STUCK_S, ACTION), flush=True)
+    fired_at = None
+    warned = False
+    while True:
+        time.sleep(TICK_S)
+        now = time.monotonic()
+        signs = [("probe", probe.stuck_for(now))]
+        signs += [("block:" + d.name, d.sample(now)) for d in devs]
+        signs.append(("writeback", wb.sample(now)))
+        worst = max(signs, key=lambda s: s[1])
+        if worst[1] < STUCK_S / 2:
+            if warned:
+                kmsg("write path moving again")
+            warned = False
+            fired_at = None
+            continue
+        desc = " ".join("%s=%.0fs" % s for s in signs)
+        if not warned:
+            warned = True
+            kmsg("write path slow: " + desc)
+        if worst[1] < STUCK_S:
+            continue
+        if uptime() < MIN_UPTIME_S:
+            continue
+        if fired_at is not None and (now - fired_at) < 600:
+            continue                    # log mode: one dump per 10 min
+        fired_at = now
+        diagnostics(desc)
+        time.sleep(DIAG_HOLD_S)
+        now = time.monotonic()
+        again = [("probe", probe.stuck_for(now))]
+        again += [("block:" + d.name, d.sample(now)) for d in devs]
+        again.append(("writeback", wb.sample(now)))
+        if max(s[1] for s in again) < STUCK_S:
+            kmsg("write path recovered during the hold; no action")
+            continue
+        if ACTION != "reboot":
+            kmsg("action=%s: not rebooting" % ACTION)
+            continue
+        kmsg("rebooting now (SysRq-b)")
+        time.sleep(2.0)                 # let the last lines leave
+        sysrq("b")
+        time.sleep(RESCUE_AFTER_S)
+        rescue_press()
+
+
+if __name__ == "__main__":
+    main()

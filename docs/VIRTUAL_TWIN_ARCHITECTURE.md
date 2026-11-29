@@ -127,7 +127,7 @@ Registered rules:
 | `VFDDisplayRule` | `state/rules/vfd_display.py` | `io/factory.py` when `enable_vfd_satellite` |
 | `PowerModeRule`, `UndervoltageProtectionRule` | `state/rules/power_management.py` | `backend/service.py` |
 | `SatelliteAccHoldRule`, `SatellitePowerRule` | `state/rules/satellite_power.py` | `backend/service.py` |
-| `DRLControlRule` | `state/rules/drl_control.py` | not registered: an example (its `DRLUserMode` and `SetDRLOutputAction` are placeholders, not in `app_state.py`/`actions.py`) |
+| `DrlControlRule` | `state/rules/drl_control.py` | `backend/service.py` (satellite 106 relay 1 on iff gear != PARK and no other exterior lamp; also the 106 ingress handler; env `BACKEND_DRL_ENABLED`, `BACKEND_DRL_RELAY_CH`) |
 
 Rules compute state; hardware side effects belong in the egress controller.
 
@@ -174,6 +174,5 @@ ClimateScreen → store.dispatch(SetFanSpeedAction(3, source=UI)) → state upda
 
 ## Open gaps
 
-- `state/rules/drl_control.py` refers to `ActionSource.RULE`, which does not exist in
-  `ActionSource`; the example would fail if registered. No DRL state exists in `AppState`; the DRL
-  satellite (106) and rain/light satellite (107) have ids but no state fields or rules.
+- The DRL satellite (106) has a rule but no state fields (its relay/PWM report stays inside
+  `DrlControlRule`); the rain/light satellite (107) has an id but no state fields or rules.

@@ -441,6 +441,17 @@ def _build_satellites() -> dict:
     kc = (env("BACKEND_SATELLITE_KEYCHAIN_DIR") or "").strip()
     if kc:
         out["satellite_keychain_dir"] = kc
+    # DRL rule (state/rules/drl_control.py): BACKEND_DRL_ENABLED=0 turns it off,
+    # BACKEND_DRL_RELAY_CH=1..4 picks the relay on satellite 106.
+    raw = (env("BACKEND_DRL_ENABLED") or "").strip().lower()
+    if raw:
+        out["drl_enabled"] = raw not in ("0", "false", "no", "off")
+    raw = (env("BACKEND_DRL_RELAY_CH") or "").strip()
+    if raw:
+        if raw in ("1", "2", "3", "4"):
+            out["drl_relay_ch"] = int(raw)
+        else:
+            logging.getLogger(__name__).error("Bad BACKEND_DRL_RELAY_CH=%r ignored", raw)
     return out
 
 

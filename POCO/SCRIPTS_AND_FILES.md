@@ -31,6 +31,7 @@ and installed with `sync.sh` / `provision.sh` ([PROVISIONING.md](PROVISIONING.md
 | `prius-wifi` | `client` \| `ap` \| `off` \| `apply` \| `suspend` \| `resume` \| `lifeline` \| `status` | Wi-Fi modes; `suspend`/`resume`/`lifeline` leave the flag; while the lifeline is ON `suspend` is a no-op and `off` keeps the AP; never touches WAN/VPN |
 | `prius-lifeline` | `run` \| `tick` \| `status` \| `state` \| `simulate-down <s>` \| `simulate-clear` | AP lifeline: hub unreachable 3 checks → car AP up until the uplink has been back 10 min; never bounces links ([NETWORKING.md](NETWORKING.md#wi-fi-ap-lifeline-prius-lifeline)); state `/run/prius-lifeline/` |
 | `prius-netwatch` | `once` \| `status` \| `check` | VPN-over-SIM watchdog, ACC-off only ([NETWORKING.md](NETWORKING.md)) |
+| `prius-iowatch` | none (daemon; env `IOWATCH_ACTION=reboot\|log`, `IOWATCH_STUCK_S`) | Disk write-path watchdog. Runs from RAM (mlockall). A probe file fsync, the block-layer counters and the writeback counters are checked every 5 s; stuck 120 s ⇒ diagnostics into the kernel log (block/UFS state, SysRq-w stacks of blocked tasks; shipped by fleet-logs), 20 s hold, then SysRq-b reboot (fallback: 12 s powerbox button press over the tty). Probe file `/var/lib/prius/iowatch.probe`. Drill: `fsfreeze -f /` (the hardware watchdog also resets the phone ~80 s into a freeze, because systemd blocks) |
 | `prius-sim-unlock` | — | one-shot QMI PIN1 verify per boot |
 | `prius-clock-fallback` | — | HTTPS `Date` clock step while NTP is unsynchronized; touches `/run/prius-clock-synced` |
 | `prius-usb` | `host` \| `device` \| `status` `[--reboot]` | USB role via DTB `dr_mode` + `mkinitfs` |
@@ -58,6 +59,7 @@ and installed with `sync.sh` / `provision.sh` ([PROVISIONING.md](PROVISIONING.md
 | `prius-wifi.service` / `.path` | oneshot / path | yes | apply `wifi-mode` at boot and on change |
 | `prius-netwatch.service` / `.timer` | oneshot / timer | **never** | timer started by `prius-power` 20 min after key-off, stopped at key-on |
 | `prius-lifeline.service` | simple (loop, `Restart=always`) | yes | uplink down ⇒ car AP up, every profile |
+| `prius-iowatch.service` | simple (`Restart=always`) | yes | stuck disk writes ⇒ diagnostics + reboot, every profile |
 | `prius-sim-unlock.service` | oneshot | yes | SIM PIN over QMI |
 | `prius-clock-fallback.service` / `.timer` | oneshot / timer | timer yes | 2 min after boot, every 5 min |
 | `prius-bled.service` | simple | yes | BLE satellites |

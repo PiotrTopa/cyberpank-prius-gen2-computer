@@ -5,7 +5,7 @@ import { cx, fmtAge, fmtUp } from '../lib/format';
 import { sendCommand } from '../lib/api';
 import type { Tone } from '../lib/tones';
 import { TONE_TEXT } from '../lib/tones';
-import type { PowerSummary } from '../hooks/usePowerSummary';
+import type { PowerSplit, PowerSummary } from '../hooks/usePowerSummary';
 import { Btn, DataRow, Dot, Panel, Segmented, Sparkline } from '../components/ui';
 import { SatellitesPanel } from '../components/SatellitesPanel';
 import { UsbHubPanel } from '../components/UsbHubPanel';
@@ -257,7 +257,9 @@ const PowerRow = ({ label, now, s }: { label: string; now?: number | null; s?: P
 
 /** Signed power over 24 h as bars around zero: amber up = drawn from the
  *  battery, green down = net charge from the solar charger. */
-function FlowBars({ points, end, height = 56 }: { points: [number, number][]; end: number; height?: number }) {
+function FlowBars({ points, acc = [], end, height = 56 }: {
+  points: [number, number][]; acc?: [number, number][]; end: number; height?: number;
+}) {
   if (points.length < 2) return <div className="text-[0.65rem] text-slate-600" style={{ height }}>no history yet</div>;
   const start = end - 86400;
   const maxUp = Math.max(0.5, ...points.map(([, v]) => v));
@@ -267,6 +269,10 @@ function FlowBars({ points, end, height = 56 }: { points: [number, number][]; en
   const bw = 100 / 96;
   return (
     <svg viewBox={`0 0 100 ${height}`} preserveAspectRatio="none" className="w-full" style={{ height }}>
+      {acc.filter(([, f]) => f > 0.02).map(([t, f]) => (
+        <rect key={`a${t}`} x={((t - start) / 86400) * 100} width={bw} y={0} height={height}
+          className="fill-hud-cyan" opacity={0.08 + 0.14 * f} />
+      ))}
       {points.map(([t, v]) => {
         const x = ((t - start) / 86400) * 100;
         const h = (Math.abs(v) / span) * height;
@@ -280,15 +286,35 @@ function FlowBars({ points, end, height = 56 }: { points: [number, number][]; en
   );
 }
 
+/** One supply state over 24 h: time, used / solar / net Wh, mean draw. */
+function SplitRow({ label, s, tone, ma }: { label: string; s?: PowerSplit; tone: string; ma?: boolean }) {
+  const wh = (v?: number | null) => (v == null ? '--' : v.toFixed(0));
+  return (
+    <div className="grid grid-cols-[1.5fr_repeat(5,1fr)] text-right text-[0.7rem] tnum">
+      <span className={cx('text-left uppercase tracking-wider text-[0.65rem]', tone)}>{label}</span>
+      <span className="text-slate-400">{s ? `${s.hours.toFixed(1)} h` : '--'}</span>
+      <span className="text-hud-amber">{wh(s?.consumed_wh)}</span>
+      <span className="text-hud-green">{wh(s?.charged_wh)}</span>
+      <span className={s?.net_wh != null && s.net_wh < 0 ? 'text-hud-green' : 'text-slate-200'}>
+        {s?.net_wh == null ? '--' : w(s.net_wh).replace(/\.\d$/, '')}
+      </span>
+      <span className="text-slate-400" title={s?.avg_ma != null ? `${s.avg_ma.toFixed(0)} mA` : undefined}>
+        {s?.avg_w == null ? '--' : ma && s.avg_ma != null ? `${s.avg_ma.toFixed(0)} mA` : `${w(s.avg_w)} W`}
+      </span>
+    </div>
+  );
+}
+
 function PowerPanel({ state, sum }: { state: AppState; sum: PowerSummary | null }) {
   const pb = state.powerbox;
   const volts = (sum?.voltage_24h ?? []).map(([, v]) => v);
   const flow = sum?.power_24h ?? [];
+  const battNet = sum?.parked?.net_wh;
   return (
     <Panel title="Power" icon={Zap} tone="amber"
-      right={sum?.energy_24h_wh != null
-        ? <span className={cx('text-[0.7rem] tnum', sum.energy_24h_wh < 0 ? 'text-hud-green' : 'text-slate-400')}>
-            net {w(sum.energy_24h_wh).replace(/\.\d$/, '')} Wh / 24 h
+      right={battNet != null
+        ? <span className={cx('text-[0.7rem] tnum', battNet < 0 ? 'text-hud-green' : 'text-slate-400')}>
+            on battery {w(battNet).replace(/\.\d$/, '')} Wh / 24 h
           </span>
         : undefined}>
       <div className="flex flex-col gap-1.5">
@@ -302,11 +328,17 @@ function PowerPanel({ state, sum }: { state: AppState; sum: PowerSummary | null 
         <div className="flex justify-between text-[0.65rem] uppercase tracking-wider tnum">
           <span className="text-slate-500">Flow · 24 h</span>
           <span>
-            <span className="text-hud-amber">▲ used {sum?.consumed_24h_wh?.toFixed(0) ?? '--'} Wh</span>
-            <span className="text-hud-green ml-2">▼ solar {sum?.charged_24h_wh?.toFixed(0) ?? '--'} Wh</span>
+            <span className="text-hud-amber">▲ used</span>
+            <span className="text-hud-green ml-2">▼ solar</span>
+            <span className="text-hud-cyan ml-2">▮ ACC on</span>
           </span>
         </div>
-        <FlowBars points={flow} end={sum?.ts ?? 0} />
+        <FlowBars points={flow} acc={sum?.acc_24h} end={sum?.ts ?? 0} />
+        <div className="grid grid-cols-[1.5fr_repeat(5,1fr)] text-right text-[0.6rem] text-slate-600 uppercase tracking-wider">
+          <span className="text-left">Wh · 24 h</span><span>time</span><span>used</span><span>solar</span><span>net</span><span>avg</span>
+        </div>
+        <SplitRow label="On battery" s={sum?.parked} tone="text-slate-300" ma />
+        <SplitRow label="ACC on" s={sum?.acc} tone="text-hud-cyan" />
       </div>
       <div className="flex flex-col gap-1">
         <div className="flex justify-between text-[0.65rem] text-slate-500 uppercase tracking-wider">
@@ -399,6 +431,9 @@ export function HomeTab({ state, now, sum, satNodes, satHolders, onOpenSystem }:
   const v = pb.system_voltage;
   const vTone: Tone = v == null ? 'dim' : v < 11.8 ? 'red' : v < 12.2 ? 'amber' : 'cyan';
   const acc = pb.acc_on ?? state.vehicle?.acc_on;
+  // Car-off (on the 12 V battery) share of the last 24 h only; never the
+  // whole-day totals, which include ACC-on time.
+  const batt: PowerSplit | undefined = sum?.parked;
   const pbAge = pb.last_update_time != null ? nowS - pb.last_update_time : null;
   const stale = pbAge == null || pbAge > 15 ? `stale ${fmtAge(pb.last_update_time, now)}` : null;
 
@@ -413,9 +448,11 @@ export function HomeTab({ state, now, sum, satNodes, satHolders, onOpenSystem }:
           value={w(pb.power_draw_w)} unit="W" tone={flowTone(pb.power_draw_w)}
           sub={pb.power_draw_w != null && pb.power_draw_w < 0 ? 'solar > load'
             : sum?.stack.avg_1h != null ? `1 h avg ${w(sum.stack.avg_1h)} W` : undefined} />
-        <Tile label="Net · 24 h" value={sum?.energy_24h_wh != null ? w(sum.energy_24h_wh).replace(/\.\d$/, '') : undefined} unit="Wh"
-          tone={flowTone(sum?.energy_24h_wh)}
-          sub={sum?.consumed_24h_wh != null ? `used ${sum.consumed_24h_wh.toFixed(0)} · solar ${sum.charged_24h_wh?.toFixed(0) ?? 0}` : undefined} />
+        <Tile label="On battery net · 24 h" value={batt?.net_wh != null ? w(batt.net_wh).replace(/\.\d$/, '') : undefined} unit="Wh"
+          tone={flowTone(batt?.net_wh)}
+          sub={batt?.consumed_wh != null
+            ? `car off only · ${batt.hours.toFixed(0)} h · used ${batt.consumed_wh.toFixed(0)} · solar ${batt.charged_wh?.toFixed(0) ?? 0}`
+            : undefined} />
       </section>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 items-start">

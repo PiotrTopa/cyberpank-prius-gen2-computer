@@ -9,6 +9,17 @@ export interface PowerAvgs {
   avg_24h: number | null;
 }
 
+/** 24 h energy of one supply state (ACC off = on the 12 V battery, or ACC on). */
+export interface PowerSplit {
+  hours: number;
+  consumed_wh: number | null;
+  charged_wh: number | null;
+  net_wh: number | null;
+  /** mean signed W / mA over the measured time in this state */
+  avg_w: number | null;
+  avg_ma: number | null;
+}
+
 export interface PowerSummary {
   ts: number;
   stack: PowerAvgs;
@@ -17,6 +28,12 @@ export interface PowerSummary {
   energy_24h_wh: number | null;
   consumed_24h_wh: number | null;
   charged_24h_wh: number | null;
+  /** ACC off: the stack runs on the 12 V battery (key-off drain) */
+  parked?: PowerSplit;
+  /** ACC on: the car supplies the stack */
+  acc?: PowerSplit;
+  /** [epoch s, 0..1] ACC-on fraction, same buckets as power_24h */
+  acc_24h?: [number, number][];
   /** [epoch s, W] signed stack power, 15-minute buckets over 24 h */
   power_24h: [number, number][];
   /** [epoch s, V] 15-minute buckets over 24 h */

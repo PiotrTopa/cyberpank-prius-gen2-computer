@@ -96,3 +96,40 @@ def test_power_summary_keeps_the_sign(tmp_path):
     pw = out["power_24h"]
     assert pw[0][1] == 6.0 and pw[-1][1] == -4.0
     assert 8 <= len(out["voltage_24h"]) <= 9 and out["voltage_24h"][0][1] == 12.5
+
+
+def test_power_summary_splits_parked_from_acc(tmp_path):
+    """Key-off (on the 12 V battery) energy is reported apart from ACC-on time."""
+    db = MetricsDatabase(str(tmp_path / "m.db"))
+    conn = db.connect()
+    now = 1_800_000_000.0
+    samples = []
+    for i in range(10800):  # 1 h parked 6 W, 1 h ACC 20 W, 1 h parked solar -4 W
+        t = now - 10800 + i
+        acc = 1.0 if 3600 <= i < 7200 else 0.0
+        stack = 20.0 if acc else (6.0 if i < 3600 else -4.0)
+        samples += [("powerbox_power", t, stack), ("powerbox_acc", t, acc),
+                    ("powerbox_current", t, stack / 12.5)]
+    db.write_samples(conn, samples)
+    db.rollup(conn, now=now + 120)
+    out = compute_power_summary(db, conn, now)
+    pk, ac = out["parked"], out["acc"]
+    assert 1.9 < pk["hours"] < 2.1 and 0.9 < ac["hours"] < 1.1
+    assert 5.8 < pk["consumed_wh"] < 6.2 and 3.8 < pk["charged_wh"] < 4.2
+    assert 1.8 < pk["net_wh"] < 2.2 and 0.9 < pk["avg_w"] < 1.1
+    assert 70 < pk["avg_ma"] < 90
+    assert 19.5 < ac["consumed_wh"] < 20.5 and ac["charged_wh"] == 0.0
+    assert 19.5 < ac["avg_w"] < 20.5
+    assert abs(pk["net_wh"] + ac["net_wh"] - out["energy_24h_wh"]) < 0.2
+    assert {v for _, v in out["acc_24h"]} == {0.0, 1.0}
+
+
+def test_power_summary_without_acc_history_is_all_parked(tmp_path):
+    db = MetricsDatabase(str(tmp_path / "m.db"))
+    conn = db.connect()
+    now = 1_800_000_000.0
+    db.write_samples(conn, [("powerbox_power", now - 3600 + i, 5.0) for i in range(3600)])
+    db.rollup(conn, now=now + 120)
+    out = compute_power_summary(db, conn, now)
+    assert 4.8 < out["parked"]["consumed_wh"] < 5.2 and out["parked"]["avg_ma"] is None
+    assert out["acc"]["hours"] == 0.0 and out["acc"]["net_wh"] is None

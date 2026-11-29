@@ -260,12 +260,12 @@ if command -v udevadm >/dev/null 2>&1; then
     log "reloaded udev rules"
 fi
 if [ "$CORE" = 1 ]; then
-    UNITS="prius-power.service prius-power.path prius-backend.service prius-bled.service prius-gnss-bridge.service prius-dt-check.service"
+    UNITS="prius-power.service prius-power.path prius-backend.service prius-bled.service prius-gnss-bridge.service prius-dt-check.service prius-iowatch.service"
     PATHS="prius-power.path"
 else
     UNITS="prius-power.service prius-power.path prius-wifi.service prius-wifi.path \
            prius-backend.service prius-bled.service prius-gnss-bridge.service backlight-off.service \
-           prius-clock-fallback.timer prius-sim-unlock.service prius-lifeline.service prius-dt-check.service"
+           prius-clock-fallback.timer prius-sim-unlock.service prius-lifeline.service prius-dt-check.service prius-iowatch.service"
     PATHS="prius-power.path prius-wifi.path prius-clock-fallback.timer"
 fi
 # netwatch is owned by prius-power (ACC off + grace); never enabled at boot.
@@ -277,6 +277,8 @@ done
 systemctl start $PATHS >/dev/null 2>&1 || true
 # prius-lifeline (uplink down => car AP up) is always on, not owned by prius-power;
 # restart so a running loop picks up a new script.
+# prius-iowatch (stuck disk writes => diagnostics + reboot): always on, pick up a new script.
+systemctl restart prius-iowatch.service >/dev/null 2>&1 || log "  (prius-iowatch start skipped)"
 [ "$CORE" = 1 ] || systemctl restart prius-lifeline.service >/dev/null 2>&1 || log "  (prius-lifeline start skipped)"
 
 if [ "$CORE" = 0 ] && command -v nmcli >/dev/null 2>&1; then
