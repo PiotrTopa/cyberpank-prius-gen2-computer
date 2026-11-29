@@ -141,6 +141,13 @@ export interface SatelliteNode {
   linked?: boolean;
   rssi?: number | null;
   caps?: string[] | null;
+  /** last BLE/Wi-Fi `status` payload without `a` (generic, any keys;
+   *  docs/SATELLITES.md §5); kept while offline */
+  telemetry?: Record<string, unknown> | null;
+  /** backend epoch seconds of that status (0 = never) */
+  telemetry_ts?: number;
+  /** last command ack from the satellite */
+  last_ack?: { cmd?: string; ok?: boolean; err?: string; ts?: number } | null;
 }
 
 export interface SatTransportStatus {

@@ -10,6 +10,8 @@ import {
 } from '../lib/satellites';
 import { Btn, Chip, DataRow, Dot, Panel, type Tone } from '../components/ui';
 import { RailChip, WakeLocks } from '../components/SatellitesPanel';
+import { AirmateCard } from '../components/AirmateCard';
+import { isAirmate } from '../lib/airmate';
 
 const PAIR_SECONDS = 120;
 
@@ -346,8 +348,13 @@ export function SatellitesTab({ sats, nodes, holders, rail, now }: {
   const showPairing = multi || sats.pairing != null;
   const pairingOpen = pairingLeft(sats.pairing, now) != null;
 
+  const heaters = nodes.filter(isAirmate);
+
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      {heaters.map((n) => (
+        <AirmateCard key={`airmate-${n.device_id}`} n={n} now={now} busy={busy} run={run} />
+      ))}
       {transports.map((t) => (
         <TransportCard key={t} t={t} st={transportStatus(sats, t, rail)} sats={sats} rail={rail}
           holders={holders} now={now} canDiscover={multi}
