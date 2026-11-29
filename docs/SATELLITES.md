@@ -448,7 +448,12 @@ payload with no per-device ingress handler is handled generically:
 `{"a":"status",…}` replaces `telemetry` whole with the payload minus `a`
 (unknown keys kept; at most 48 keys, keys ≤ 32 chars, strings ≤ 128 chars,
 nested values ≤ 512 B of JSON, NaN → null), `{"a":"ack",…}` sets `last_ack`
-(a failed ack is also logged as a warning); anything else is ignored. The
+(a failed ack is also logged as a warning); anything else is ignored.
+`rst` (reset reason, sent only in a session's first status) is latched: a
+status without it keeps the previous value. A non-zero integer `btn` (button
+events since the last status) is also dispatched as
+`InputEventAction(device="satellite:<id>", event="btn", value=<mask>)`, which
+the backend re-broadcasts to clients as an `input` event. The
 values stay when the node goes offline; clients grey them out using `online`
 and `telemetry_ts`. RS485 payloads keep going through the gateway ingress
 handlers and never reach this path. `reported_config` keeps its meaning (the
@@ -466,8 +471,8 @@ config the satellite acknowledged); telemetry is not folded into it.
 | `satellite_forget` | `sat_id` | remove from keychain, disconnect (a valid cert can bring it back) |
 | `satellite_revoke` | `sat_id` | revoke fp, disconnect; on a node without `fp` (auth none, RS485) it is a no-op error `"nothing to revoke"` |
 
-| `airmate_set` | `sat_id` (300–499), `mode?` (`auto\|off\|manual`), `setpoint?` (alias `sp`, −5..40 °C, rounded to 0.1), `th?`, `usb?`, `heat?` (0–100) + `fan?` (manual only, both required) | airmate heater satellite: `auto` → `{"a":"auto"[,"sp"]}`; `off` → `{"a":"local"}` then `{"a":"set","th":false}`; `manual` → `{"a":"manual","heat","fan"}`; no mode → `{"a":"set"}` with any of `sp`/`th`/`usb`; with a mode, `usb` (and for off/manual a set-point) follows as one extra `set`. `th` with a mode is refused |
-| `airmate_display` | `sat_id`, `text?` (≤ 4 printable ASCII), `bright?` (1–8) | `{"a":"display",…}`, at least one key |
+| `airmate_set` | `sat_id` (300–499), `mode?` (`auto\|off\|manual`), `setpoint?` (alias `sp`, −5..40 °C, rounded to 0.1), `th?`, `usb?`, `heat?` (0–100) / `fan?` (manual only, at least one) | airmate heater satellite: `auto` → `{"a":"auto"[,"sp"]}`; `off` → `{"a":"local"}` then `{"a":"set","th":false}`; `manual` → `{"a":"manual"[,"heat"][,"fan"]}` (the satellite ends manual mode itself on link loss); no mode → `{"a":"set"}` with any of `sp`/`th`/`usb`; with a mode, `usb` (and for off/manual a set-point) follows as one extra `set`. `th` with a mode is refused |
+| `airmate_display` | `sat_id`, `text?` (`auto`, or ≤ 4 printable ASCII glyphs, `.` not counted), `bright?` (1–8) | `{"a":"display",…}`, at least one key; custom text puts the board in manual mode |
 | `airmate_local` / `airmate_status` / `airmate_ping` | `sat_id` | `{"a":"local"}` / `{"a":"status"}` / `{"a":"ping"}` |
 
 The `airmate_*` commands queue `EnqueueSatelliteCommandAction`s at priority 30

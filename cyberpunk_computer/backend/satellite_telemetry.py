@@ -6,8 +6,15 @@ handler (the RS485-style handlers, e.g. the DRL rule) lands here:
 * ``{"a":"status", ...}`` -> ``SatelliteNode.telemetry`` (the payload without
   its ``a`` key, sanitised) + ``telemetry_ts``. Any keys are accepted, so a
   new satellite needs no backend change to show its readings; the airmate
-  heater satellite (``board, t, sp, th, h, fan, usb, mode, err, age, bfw,
-  vin, llp, btn``) is one such payload.
+  heater satellite (``board, t, sp, th, h, fan, usb, mode, op, man, err, age,
+  bfw, vin, llp, lls, btn, rst``) is one such payload.
+  Keys in ``LATCHED_KEYS`` (``rst``, the reset reason a satellite sends only in
+  the first status of a session) are carried over from the previous telemetry
+  while later statuses leave them out.
+* A non-zero integer ``btn`` in a status (button-event bitmask since the last
+  status, e.g. airmate: 1 power, 2 purifier, 4 up, 8 down) is also dispatched
+  as ``InputEventAction(device="satellite:<id>", event="btn", value=<mask>)``,
+  which the backend re-broadcasts as an ``input`` event and rules can react to.
 * ``{"a":"ack","cmd":"set","ok":false,"err":"…"}`` -> ``SatelliteNode.last_ack``
   (failures are also logged as warnings).
 
@@ -21,7 +28,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from ..state.actions import Action, ActionSource, UpdateSatelliteNodeAction
+from ..state.actions import Action, ActionSource, InputEventAction, UpdateSatelliteNodeAction
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +40,8 @@ MAX_NESTED_JSON = 512
 
 # Keys of a status payload that are envelope/protocol, not readings.
 _DROP_KEYS = frozenset({"a"})
+# Sent once per session; kept in telemetry until a status carries a new value.
+LATCHED_KEYS = ("rst",)
 
 
 def _clean_value(value: Any) -> Any:
@@ -90,8 +99,14 @@ def satellite_message_actions(sat_id: int, payload: Dict[str, Any],
     """Actions for one authenticated BLE/Wi-Fi satellite payload."""
     a: Optional[str] = payload.get("a") if isinstance(payload, dict) else None
     if a == "status":
-        return [UpdateSatelliteNodeAction(sat_id, telemetry=telemetry_from_status(payload),
-                                          source=source)]
+        tel = telemetry_from_status(payload)
+        out: List[Action] = [UpdateSatelliteNodeAction(sat_id, telemetry=tel,
+                                                       telemetry_latch=LATCHED_KEYS,
+                                                       source=source)]
+        btn = tel.get("btn")
+        if isinstance(btn, int) and not isinstance(btn, bool) and btn:
+            out.append(InputEventAction(f"satellite:{sat_id}", "btn", btn, source=source))
+        return out
     if a == "ack":
         ack = ack_from_payload(payload)
         if not ack["ok"]:

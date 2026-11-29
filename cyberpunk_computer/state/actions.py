@@ -12,7 +12,7 @@ Action types:
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class ActionType(Enum):
@@ -1863,7 +1863,9 @@ class UpdateSatelliteNodeAction(Action):
     restart.
 
     ``telemetry`` (dict) replaces the node's telemetry and stamps
-    ``telemetry_ts``; ``ack`` (dict) is stored as ``last_ack`` with a ``ts``.
+    ``telemetry_ts`` (``telemetry_latch`` keys missing from it are kept from
+    the previous telemetry); ``ack`` (dict) is stored as ``last_ack`` with a
+    ``ts``.
     """
     def __init__(
         self,
@@ -1887,6 +1889,7 @@ class UpdateSatelliteNodeAction(Action):
         clear_fp: bool = False,
         telemetry: Optional[dict] = None,
         ack: Optional[dict] = None,
+        telemetry_latch: Tuple[str, ...] = (),
     ):
         super().__init__(ActionType.UPDATE_SATELLITE_NODE, source)
         self.device_id = device_id
@@ -1911,6 +1914,8 @@ class UpdateSatelliteNodeAction(Action):
         # telemetry_ts; ``ack`` becomes SatelliteNode.last_ack (+ "ts").
         self.telemetry = telemetry
         self.ack = ack
+        # Keys kept from the previous telemetry when the new one lacks them.
+        self.telemetry_latch = tuple(telemetry_latch or ())
 
 
 class SetSatelliteQueueAction(Action):

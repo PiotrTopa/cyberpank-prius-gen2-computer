@@ -7,8 +7,8 @@ import { ChevronDown, ChevronRight, Heater, Minus, Plus, RefreshCw, TriangleAler
 import type { SatelliteNode } from '../types';
 import { cx, fmtAge } from '../lib/format';
 import {
-  DISPLAY_RE, SP_MAX, SP_MIN, SP_STEP, airmateTelemetry, clampSp, decodeButtons, decodeErrors,
-  heaterState, manualParams, modeParams, staleReason,
+  SP_MAX, SP_MIN, SP_STEP, airmateTelemetry, clampSp, decodeButtons, decodeErrors,
+  displayTextOk, heaterState, linkLossNote, manualParams, modeParams, staleReason,
 } from '../lib/airmate';
 import { Btn, Chip, DataRow, Dot, Meter, Panel, Segmented, StatusRow, type Tone } from './ui';
 
@@ -35,6 +35,7 @@ export function AirmateCard({ n, now, busy, run, className }: {
   const stale = staleReason(n, t, now);
   const errors = decodeErrors(t.err);
   const buttons = decodeButtons(t.btn);
+  const lossNote = linkLossNote(t);
   const ack = n.last_ack;
   const k = (s: string) => `airmate:${id}:${s}`;
 
@@ -93,6 +94,7 @@ export function AirmateCard({ n, now, busy, run, className }: {
           The board lost the ESP: the thermostat stays off until switched on again (Auto).
         </p>
       ) : null}
+      {lossNote && state !== 'auto' && <p className="text-[0.65rem] text-hud-amber">{lossNote}</p>}
 
       {/* Primary control: Auto / Off + set-point */}
       <div className="flex flex-col gap-2">
@@ -135,6 +137,8 @@ export function AirmateCard({ n, now, busy, run, className }: {
         <DataRow label="Board" value={t.board === false ? 'missing' : t.board ? `mode ${t.mode ?? '?'}` : null}
           tone={t.board === false ? 'red' : undefined} />
         {buttons.length > 0 && <DataRow label="Buttons" value={buttons.join(' · ')} />}
+        <DataRow label="Link loss" value={t.lls ? `${t.lls}${t.llp != null ? ` · policy ${t.llp}` : ''}` : null}
+          tone={t.lls && t.lls !== 'ok' ? 'amber' : undefined} />
         {ack?.cmd && (
           <div className="flex justify-between items-baseline gap-3 text-[0.7rem]">
             <span className="text-slate-500 uppercase tracking-wider">Last ack</span>
@@ -145,7 +149,7 @@ export function AirmateCard({ n, now, busy, run, className }: {
           </div>
         )}
         <span className="text-[0.6rem] text-slate-600 normal-case">
-          {[t.bfw, t.ver, t.llp != null ? `link-loss ${t.llp}` : null].filter(Boolean).join(' · ')}
+          {[t.bfw, t.ver, t.rst ? `reset ${t.rst}` : null].filter(Boolean).join(' · ')}
         </span>
       </div>
 
@@ -159,7 +163,9 @@ export function AirmateCard({ n, now, busy, run, className }: {
           <p className="text-[0.65rem] text-hud-amber flex gap-1.5">
             <TriangleAlert size={12} className="shrink-0 mt-0.5" />
             Manual mode drives the heater directly and bypasses the thermostat. The board still
-            applies its own limits (over-temperature and NTC latches, ESP watchdog). Use Auto to hand back.
+            applies its own limits (over-temperature and NTC latches, heater and ESP watchdogs), and the
+            satellite ends manual mode when the car link drops. Custom display text also puts the board
+            in manual mode (text "auto" hands the display back). Use Auto to hand back.
           </p>
           <label className="flex flex-col gap-1">
             <span className="flex justify-between"><Label>Heater duty</Label><span className="text-xs tnum text-slate-100">{heat} %</span></span>
@@ -181,8 +187,8 @@ export function AirmateCard({ n, now, busy, run, className }: {
           <div className="flex flex-wrap items-end gap-2 border-t border-ink-700 pt-2">
             <label className="flex flex-col gap-1">
               <Label>Display text</Label>
-              <input className={cx(input, 'w-20', !DISPLAY_RE.test(text) && 'border-hud-red/60')} value={text}
-                maxLength={4} placeholder="≤4" onChange={(e) => setText(e.target.value)} />
+              <input className={cx(input, 'w-20', !displayTextOk(text) && 'border-hud-red/60')} value={text}
+                maxLength={8} placeholder="≤4" onChange={(e) => setText(e.target.value)} />
             </label>
             <label className="flex flex-col gap-1">
               <Label>Bright</Label>
@@ -190,7 +196,7 @@ export function AirmateCard({ n, now, busy, run, className }: {
                 {[1, 2, 3, 4, 5, 6, 7, 8].map((b) => <option key={b} value={b}>{b}</option>)}
               </select>
             </label>
-            <Btn className="py-1" disabled={!DISPLAY_RE.test(text) || busy === k('disp')}
+            <Btn className="py-1" disabled={!displayTextOk(text) || busy === k('disp')}
               onClick={() => run(k('disp'), 'airmate_display', { sat_id: id, text, bright })}>Send</Btn>
             <Btn className="py-1" disabled={busy === k('disp')}
               onClick={() => run(k('disp'), 'airmate_display', { sat_id: id, bright })}>Bright only</Btn>

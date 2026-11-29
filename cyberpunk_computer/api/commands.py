@@ -545,8 +545,9 @@ def airmate_payloads(params: Dict[str, Any]) -> List[Dict[str, Any]]:
       thermostat on);
     * ``mode: off``    -> ``{"a":"local"}`` then ``{"a":"set","th":false}``
       (back to the board thermostat, switched off);
-    * ``mode: manual`` -> ``{"a":"manual","heat":0..100,"fan":bool}`` (both
-      required; the board's own safety limits still apply);
+    * ``mode: manual`` -> ``{"a":"manual"[,"heat":0..100][,"fan":bool]}`` (at
+      least one; the board's own safety limits still apply, and the satellite
+      ends manual mode by itself when the car link drops);
     * no mode          -> ``{"a":"set"}`` with any of ``sp``/``th``/``usb``.
 
     With a mode, ``usb`` (and for ``off``/``manual`` a set-point) follow as one
@@ -594,12 +595,16 @@ def airmate_payloads(params: Dict[str, Any]) -> List[Dict[str, Any]]:
     else:  # manual
         heat = params.get("heat")
         fan = params.get("fan")
-        if heat is None or fan is None:
-            raise CommandError("mode 'manual' needs both 'heat' (0..100) and 'fan' (bool)")
-        if isinstance(heat, bool) or (isinstance(heat, float) and not heat.is_integer()):
-            raise CommandError("parameter 'heat' must be an integer")
-        out.append({"a": "manual", "heat": _as_int(heat, "heat", 0, 100),
-                    "fan": _as_bool(fan, "fan")})
+        if heat is None and fan is None:
+            raise CommandError("mode 'manual' needs 'heat' (0..100) and/or 'fan' (bool)")
+        body = {"a": "manual"}
+        if heat is not None:
+            if isinstance(heat, bool) or (isinstance(heat, float) and not heat.is_integer()):
+                raise CommandError("parameter 'heat' must be an integer")
+            body["heat"] = _as_int(heat, "heat", 0, 100)
+        if fan is not None:
+            body["fan"] = _as_bool(fan, "fan")
+        out.append(body)
         if sp is not None:
             extra["sp"] = sp
     if usb is not None:
@@ -630,8 +635,14 @@ def _build_airmate_display(params: Dict[str, Any]) -> Action:
     body: Dict[str, Any] = {"a": "display"}
     text = params.get("text")
     if text is not None:
-        if not isinstance(text, str) or len(text) > 4 or not all(32 <= ord(c) < 127 for c in text):
-            raise CommandError("parameter 'text' must be at most 4 printable ASCII characters")
+        # Up to 4 glyphs; '.' adds a decimal point and does not count; "auto"
+        # hands the display back to the board. Custom text puts the board in
+        # manual mode (the thermostat stops regulating).
+        if (not isinstance(text, str) or len(text) > 8
+                or not all(32 <= ord(c) < 127 for c in text)
+                or (text != "auto" and len(text.replace(".", "")) > 4)):
+            raise CommandError("parameter 'text' must be 'auto' or at most 4 printable ASCII "
+                               "glyphs ('.' does not count)")
         body["text"] = text
     bright = params.get("bright")
     if bright is not None:
@@ -1039,7 +1050,7 @@ COMMANDS: Dict[str, Dict[str, Any]] = {
             "Airmate heater satellite: operating mode, set-point, thermostat, USB, "
             "manual heater. mode=auto -> {a:auto[,sp]} (leave manual, set-point, "
             "thermostat on); mode=off -> {a:local} + {a:set,th:false}; mode=manual "
-            "-> {a:manual,heat,fan} (board safety limits still apply); no mode -> "
+            "-> {a:manual[,heat][,fan]} (board safety limits still apply; ends on link loss); no mode -> "
             "{a:set} with any of setpoint/th/usb. usb with a mode follows as one "
             "extra set. Result in satellites.nodes[sat_id].telemetry / last_ack."
         ),
@@ -1049,14 +1060,16 @@ COMMANDS: Dict[str, Dict[str, Any]] = {
             "setpoint": "float -5..40 C, rounded to 0.1 (optional; alias 'sp')",
             "th": "bool thermostat (optional; not with mode)",
             "usb": "bool USB output (optional)",
-            "heat": "int 0..100 heater duty % (mode manual only, required there)",
-            "fan": "bool PTC fan (mode manual only, required there)",
+            "heat": "int 0..100 heater duty % (mode manual only; heat and/or fan)",
+            "fan": "bool PTC fan (mode manual only; heat and/or fan)",
         },
     },
     "airmate_display": {
         "builder": _build_airmate_display,
-        "description": "Airmate heater satellite: board display text and/or brightness.",
-        "params": {"sat_id": "int 300..499", "text": "string, at most 4 printable ASCII chars (optional)",
+        "description": "Airmate heater satellite: board display text and/or brightness. "
+                       "Custom text puts the board in manual mode; text 'auto' hands it back.",
+        "params": {"sat_id": "int 300..499",
+                   "text": "'auto' or up to 4 printable ASCII glyphs, '.' not counted (optional)",
                    "bright": "int 1..8 (optional; at least one of text/bright)"},
     },
     "airmate_local": {

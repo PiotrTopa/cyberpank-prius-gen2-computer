@@ -1360,7 +1360,11 @@ class Store:
             if getattr(action, "caps", None) is not None:
                 kwargs["caps"] = tuple(str(c) for c in action.caps)
             if getattr(action, "telemetry", None) is not None:
-                kwargs["telemetry"] = dict(action.telemetry)
+                tel = dict(action.telemetry)
+                for key in getattr(action, "telemetry_latch", ()) or ():
+                    if key not in tel and key in node.telemetry:
+                        tel[key] = node.telemetry[key]
+                kwargs["telemetry"] = tel
                 kwargs["telemetry_ts"] = now
             if getattr(action, "ack", None) is not None:
                 kwargs["last_ack"] = {**dict(action.ack), "ts": now}

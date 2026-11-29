@@ -130,9 +130,10 @@ C airmate_set     '{"sat_id":300,"mode":"auto","setpoint":21.5}'   # leave manua
 C airmate_set     '{"sat_id":300,"setpoint":22}'                   # set-point only
 C airmate_set     '{"sat_id":300,"usb":false}'
 C airmate_set     '{"sat_id":300,"mode":"off"}'                    # local, then th:false
-C airmate_set     '{"sat_id":300,"mode":"manual","heat":30,"fan":true}'   # board limits still apply
+C airmate_set     '{"sat_id":300,"mode":"manual","heat":30,"fan":true}'   # heat and/or fan; board limits still apply
 C airmate_local   '{"sat_id":300}'
-C airmate_display '{"sat_id":300,"text":"HI","bright":3}'
+C airmate_display '{"sat_id":300,"text":"HI","bright":3}'          # custom text = board manual mode
+C airmate_display '{"sat_id":300,"text":"auto"}'                   # display back to the board
 C airmate_status  '{"sat_id":300}'
 C airmate_ping    '{"sat_id":300}'
 # raw passthrough still works:
@@ -144,6 +145,10 @@ An invalid request is refused with HTTP 400 before anything is queued
 `mode: manual`, …). A queued command waits up to 20 s for an authenticated
 link. The satellite answers with a fresh `status` (→ `telemetry`) and an `ack`
 (→ `last_ack`, e.g. `{"cmd":"set","ok":false,"err":"board timeout"}`).
+After a link loss the satellite's default policy (`llp` 3) stops heating and
+leaves the thermostat off (`lls` = `cooldown`/`off`): send `mode: auto` again.
+`rst` (reset reason) arrives only in a session's first status; the backend
+keeps it in `telemetry`.
 The live state stream is `ws://127.0.0.1:8080/api/v1/stream`.
 
 ## Without a radio

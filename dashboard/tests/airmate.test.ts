@@ -2,13 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   airmateTelemetry, clampSp, decodeButtons, decodeErrors, heaterState, isAirmate, manualParams,
-  modeParams, staleReason, DISPLAY_RE,
+  modeParams, staleReason, displayTextOk, linkLossNote,
 } from '../src/lib/airmate.ts';
 
 const node = (over: Record<string, unknown> = {}) => ({
   device_id: 301, online: true, caps: ['airmate', 'temp'], telemetry_ts: 1000,
   telemetry: { board: true, t: 21.4, sp: 21.5, th: true, h: 100, fan: true, usb: true, mode: 'L',
-    state: 'auto', err: 0, vin: 24.3, btn: 5, extra: 'kept' },
+    op: 'auto', man: false, err: 0, vin: 24.3, btn: 5, lls: 'ok', llp: 3, rst: 'power', extra: 'kept' },
   ...over,
 });
 
@@ -18,14 +18,19 @@ test('telemetry is typed, wrong types read as absent, extras kept', () => {
   assert.equal(t.th, undefined);
   assert.equal(t.sp, 20);
   assert.equal(t.extra, 7);
+  const full = airmateTelemetry(node());
+  assert.equal(full.lls, 'ok');
+  assert.equal(full.rst, 'power');
+  assert.equal(full.llp, 3);
   assert.deepEqual(airmateTelemetry({ device_id: 1 }).t, undefined);
 });
 
 test('heater state: reported, then derived', () => {
   assert.equal(heaterState(airmateTelemetry(node())), 'auto');
   assert.equal(heaterState({ mode: 'R', th: true }), 'manual');
+  assert.equal(heaterState({ man: true, mode: 'L', th: true }), 'manual');
   assert.equal(heaterState({ mode: 'L', th: false }), 'off');
-  assert.equal(heaterState({ state: 'off', th: true }), 'off');
+  assert.equal(heaterState({ op: 'off', th: true }), 'off');
   assert.equal(heaterState({}), undefined);
 });
 
@@ -50,7 +55,8 @@ test('set-point clamp + command params', () => {
   assert.deepEqual(modeParams(301, 'auto', 22.04), { sat_id: 301, mode: 'auto', setpoint: 22 });
   assert.deepEqual(modeParams(301, 'off', 22), { sat_id: 301, mode: 'off' });
   assert.deepEqual(manualParams(301, 120, false), { sat_id: 301, mode: 'manual', heat: 100, fan: false });
-  assert.ok(DISPLAY_RE.test('HEAt') && DISPLAY_RE.test('') && !DISPLAY_RE.test('HELLO'));
+  assert.ok(displayTextOk('HEAt') && displayTextOk('') && displayTextOk('auto') && displayTextOk('21.5.'));
+  assert.ok(!displayTextOk('HELLO') && !displayTextOk('1.2.3.4.5'));
 });
 
 test('stale reasons', () => {
@@ -61,4 +67,10 @@ test('stale reasons', () => {
   assert.equal(staleReason(node({ online: false }), t, 1010_000), 'offline');
   assert.equal(staleReason(n, { ...t, board: false }, 1010_000), 'board missing');
   assert.equal(staleReason(node({ telemetry_ts: 0 }), t, 1010_000), 'no data');
+});
+
+test('link-loss note', () => {
+  assert.equal(linkLossNote({ lls: 'ok' }), null);
+  assert.match(linkLossNote({ lls: 'off' }) ?? '', /until Auto/);
+  assert.match(linkLossNote({ lls: 'cooldown' }) ?? '', /until Auto/);
 });

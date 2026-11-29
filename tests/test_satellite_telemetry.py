@@ -19,6 +19,7 @@ from cyberpunk_computer.backend.satellite_telemetry import (
 from cyberpunk_computer.state.actions import (
     BatchAction,
     EnqueueSatelliteCommandAction,
+    InputEventAction,
     UpdateSatelliteNodeAction,
 )
 from cyberpunk_computer.state.store import Store
@@ -26,8 +27,9 @@ from cyberpunk_computer.state.store import Store
 AIRMATE_STATUS = {
     "a": "status", "ver": "airmate-sat-0.2", "up": 1234, "board": True,
     "t": 21.4, "sp": 21.5, "th": True, "h": 100, "fan": True, "usb": True,
-    "mode": "L", "state": "auto", "err": 0, "age": 0, "bfw": "airmate fw 1.0",
-    "vin": 24.3, "llp": 0, "btn": 5,
+    "mode": "L", "op": "auto", "man": False, "err": 0, "age": 0,
+    "bfw": "airmate fw 1.0", "vin": 24.3, "llp": 3, "lls": "ok", "btn": 0,
+    "rst": "power",
 }
 
 
@@ -36,8 +38,8 @@ AIRMATE_STATUS = {
 def test_status_keeps_all_airmate_keys_and_drops_a():
     tel = telemetry_from_status(AIRMATE_STATUS)
     assert "a" not in tel
-    for k in ("board", "t", "sp", "th", "h", "fan", "usb", "mode", "state", "err",
-              "age", "bfw", "vin", "llp", "btn", "ver", "up"):
+    for k in ("board", "t", "sp", "th", "h", "fan", "usb", "mode", "op", "man", "err",
+              "age", "bfw", "vin", "llp", "lls", "btn", "rst", "ver", "up"):
         assert tel[k] == AIRMATE_STATUS[k]
 
 
@@ -60,7 +62,7 @@ def test_status_key_count_bounded():
 
 
 def test_message_actions_status_ack_other(caplog):
-    (act,) = satellite_message_actions(301, AIRMATE_STATUS)
+    (act,) = satellite_message_actions(301, AIRMATE_STATUS)     # btn 0: no event
     assert isinstance(act, UpdateSatelliteNodeAction)
     assert act.device_id == 301 and act.telemetry["t"] == 21.4 and act.ack is None
     with caplog.at_level("WARNING"):
@@ -71,6 +73,10 @@ def test_message_actions_status_ack_other(caplog):
     assert "sp out of range" in caplog.text
     (ok,) = satellite_message_actions(301, {"a": "ack", "cmd": "auto", "ok": True})
     assert ok.ack == {"cmd": "auto", "ok": True}
+    upd, ev = satellite_message_actions(301, {**AIRMATE_STATUS, "btn": 5})
+    assert isinstance(ev, InputEventAction)
+    assert (ev.device, ev.event, ev.value) == ("satellite:301", "btn", 5)
+    assert len(satellite_message_actions(301, {**AIRMATE_STATUS, "btn": True})) == 1
     assert satellite_message_actions(301, {"a": "hello"}) == []
     assert satellite_message_actions(301, {"t": 1}) == []
 
@@ -90,7 +96,19 @@ def test_reducer_telemetry_and_ack():
     assert node.name == "airmate" and node.online          # other fields untouched
     ts = node.telemetry_ts
 
-    # Replaced whole on the next status (a key that disappeared is gone).
+    assert node.telemetry["rst"] == "power"
+
+    # rst comes only in a session's first status: latched across later ones.
+    later = {k: v for k, v in AIRMATE_STATUS.items() if k != "rst"}
+    for a in satellite_message_actions(301, {**later, "t": 22.0}):
+        store.dispatch(a)
+    node = store.state.satellites.nodes[301]
+    assert node.telemetry["t"] == 22.0 and node.telemetry["rst"] == "power"
+    for a in satellite_message_actions(301, {**AIRMATE_STATUS, "rst": "wdt"}):
+        store.dispatch(a)
+    assert store.state.satellites.nodes[301].telemetry["rst"] == "wdt"
+
+    # Replaced whole otherwise (a key that disappeared is gone; no latch asked).
     store.dispatch(UpdateSatelliteNodeAction(301, telemetry={"board": False}))
     node = store.state.satellites.nodes[301]
     assert dict(node.telemetry) == {"board": False} and node.telemetry_ts >= ts
@@ -116,7 +134,7 @@ def test_telemetry_serializes_into_state():
     for a in satellite_message_actions(302, AIRMATE_STATUS):
         store.dispatch(a)
     node = serialize_state(store.state)["satellites"]["nodes"]["302"]
-    assert node["telemetry"]["state"] == "auto" and node["telemetry"]["btn"] == 5
+    assert node["telemetry"]["op"] == "auto" and node["telemetry"]["lls"] == "ok"
     assert node["telemetry_ts"] > 0 and node["last_ack"] == {}
 
 
@@ -148,6 +166,8 @@ class TestAirmateCommands:
             {"a": "manual", "heat": 40, "fan": True}]
         assert airmate_payloads({"mode": "manual", "heat": "0", "fan": 0, "usb": True}) == [
             {"a": "manual", "heat": 0, "fan": False}, {"a": "set", "usb": True}]
+        assert airmate_payloads({"mode": "manual", "heat": 50}) == [{"a": "manual", "heat": 50}]
+        assert airmate_payloads({"mode": "manual", "fan": True}) == [{"a": "manual", "fan": True}]
 
     @pytest.mark.parametrize("params", [
         {},                                         # nothing to set
@@ -158,8 +178,7 @@ class TestAirmateCommands:
         {"mode": "auto", "heat": 10, "fan": True},  # heat/fan only in manual
         {"mode": "off", "fan": True},
         {"heat": 10, "fan": True},                  # heat/fan without mode
-        {"mode": "manual", "heat": 50},             # fan missing
-        {"mode": "manual", "fan": True},            # heat missing
+        {"mode": "manual"},                         # neither heat nor fan
         {"mode": "manual", "heat": 101, "fan": True},
         {"mode": "manual", "heat": -1, "fan": True},
         {"mode": "manual", "heat": 50.5, "fan": True},
@@ -191,7 +210,11 @@ class TestAirmateCommands:
             "a": "display", "text": ""}
         assert build_command("airmate_display", {"sat_id": 301, "bright": "1"}).payload == {
             "a": "display", "bright": 1}
-        for bad in ({}, {"text": "HELLO"}, {"text": "ż"}, {"text": 12}, {"bright": 0},
+        assert build_command("airmate_display", {"sat_id": 301, "text": "21.5."}).payload == {
+            "a": "display", "text": "21.5."}                      # '.' is not a glyph
+        assert build_command("airmate_display", {"sat_id": 301, "text": "auto"}).payload == {
+            "a": "display", "text": "auto"}
+        for bad in ({}, {"text": "HELLO"}, {"text": "1.2.3.4.5"}, {"text": "ż"}, {"text": 12}, {"bright": 0},
                     {"bright": 9}, {"bright": True}):
             with pytest.raises(CommandError):
                 build_command("airmate_display", {"sat_id": 301, **bad})
@@ -260,7 +283,7 @@ def test_service_generic_telemetry_and_ordered_commands(tmp_path):
         t.data(addr, AIRMATE_STATUS)
         reg.tick()
         node = store.state.satellites.nodes[sat_id]
-        assert node.telemetry["state"] == "auto" and node.telemetry["vin"] == 24.3
+        assert node.telemetry["op"] == "auto" and node.telemetry["vin"] == 24.3
         assert node.fw_version == "airmate-sat-0.2" and "airmate" in node.caps
 
         t.data(addr, {"a": "ack", "cmd": "set", "ok": False, "err": "busy"})
