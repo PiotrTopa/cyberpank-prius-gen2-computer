@@ -69,6 +69,14 @@ export interface ManifestField {
   default?: unknown;
 }
 
+export interface ManifestCommand { name: string; params?: Record<string, unknown> }
+
+/** Option of an enum control; `command` / `confirm` replace the control's own for it. */
+export interface ManifestControlOption extends ManifestOption { confirm?: string; command?: ManifestCommand }
+
+/** `visible_when` clause: the metric's current value is (`in`) / is not (`not_in`) one of these. */
+export interface VisibilityClause { metric: string; in?: Scalar[]; not_in?: Scalar[] }
+
 export interface ManifestControl {
   id: string;
   label: string;
@@ -80,15 +88,16 @@ export interface ManifestControl {
   step?: number;
   decimals?: number;
   default?: unknown;
-  options?: ManifestOption[];
+  options?: ManifestControlOption[];
   fields?: ManifestField[];
+  visible_when?: VisibilityClause | VisibilityClause[];
   advanced?: boolean;
   confirm?: string;
   hint?: string;
   tone?: ManifestTone;
   icon?: string;
   placement?: 'body' | 'header';
-  command: { name: string; params?: Record<string, unknown> };
+  command: ManifestCommand;
 }
 
 export interface Manifest {
@@ -241,6 +250,45 @@ export function showOnOverview(n: ManifestNode, nowMs: number, recentS = OVERVIE
   return last > 0 && nowMs / 1000 - last <= recentS;
 }
 
+/** Can `v` be a value of this metric? (wrong-typed telemetry reads as unknown) */
+function valueFits(metric: ManifestMetric, v: unknown): v is Scalar {
+  switch (metric.kind) {
+    case 'enum': return (metric.options ?? []).some((o) => o.value === v);
+    case 'bool': return typeof v === 'boolean';
+    case 'number': return typeof v === 'number' && Number.isFinite(v);
+    case 'bitmask': return typeof v === 'number' && Number.isInteger(v);
+    default: return typeof v === 'string';
+  }
+}
+
+/** Is a control shown for this telemetry? Every `visible_when` clause must hold; a metric whose
+ *  value is unknown (absent without default, wrong type, unknown enum value) hides the control. */
+export function controlVisible(c: ManifestControl, m: Manifest, t: Record<string, unknown>): boolean {
+  const vw = c.visible_when;
+  if (!vw) return true;
+  for (const clause of Array.isArray(vw) ? vw : [vw]) {
+    const metric = metricByKey(m, clause.metric);
+    if (!metric) return false;
+    const v = rawValue(metric, t);
+    if (!valueFits(metric, v)) return false;
+    if (clause.in && !clause.in.includes(v)) return false;
+    if (clause.not_in && clause.not_in.includes(v)) return false;
+  }
+  return true;
+}
+
+/** The option of an enum control for a value. */
+export const controlOption = (c: ManifestControl, value: unknown): ManifestControlOption | undefined =>
+  c.type === 'enum' ? c.options?.find((o) => o.value === value) : undefined;
+
+/** Command sent for a value: an enum option's own command, else the control's. */
+export const commandFor = (c: ManifestControl, value?: unknown): ManifestCommand =>
+  controlOption(c, value)?.command ?? c.command;
+
+/** Confirm text for a value: an enum option's own, else the control's. */
+export const confirmFor = (c: ManifestControl, value?: unknown): string | undefined =>
+  controlOption(c, value)?.confirm ?? c.confirm;
+
 /** Current value of a control from its `value` metric. */
 export function controlValue(c: ManifestControl, m: Manifest, t: Record<string, unknown>): Scalar | undefined {
   const metric = metricByKey(m, c.value);
@@ -288,16 +336,31 @@ export const fieldDefaults = (c: ManifestControl): Record<string, unknown> =>
       : f.type === 'switch' ? false : f.type === 'number' ? f.min ?? 0 : f.type === 'text' ? '' : f.options?.[0]?.value,
   ]));
 
-/** Command params with placeholders filled; null / "" placeholders drop the param. */
-export function buildParams(c: ManifestControl, ctx: { satId: number; value?: unknown; fields?: Record<string, unknown> }): Record<string, unknown> {
+/** Params of `commandFor(c, value)` with placeholders filled: `$sat_id`, `$value`, `$field.<id>`,
+ *  `$metric.<key>` and `{"$metric": key, "default": v}` (current telemetry; needs `manifest` and
+ *  `telemetry`); null / "" placeholders drop the param. */
+export function buildParams(c: ManifestControl, ctx: {
+  satId: number; value?: unknown; fields?: Record<string, unknown>; manifest?: Manifest; telemetry?: Record<string, unknown>;
+}): Record<string, unknown> {
+  const metricValue = (key: unknown): unknown => {
+    const metric = ctx.manifest && typeof key === 'string' ? metricByKey(ctx.manifest, key) : undefined;
+    if (!metric) return undefined;
+    const v = rawValue(metric, ctx.telemetry ?? {});
+    return valueFits(metric, v) ? v : undefined;
+  };
   const fill = (v: unknown): unknown => {
     if (v === '$sat_id') return ctx.satId;
     if (v === '$value') return ctx.value;
     if (typeof v === 'string' && v.startsWith('$field.')) return ctx.fields?.[v.slice(7)];
+    if (typeof v === 'string' && v.startsWith('$metric.')) return metricValue(v.slice(8));
+    if (v && typeof v === 'object' && '$metric' in v) {
+      const ph = v as { $metric: unknown; default?: unknown };
+      return metricValue(ph.$metric) ?? ph.default;
+    }
     return v;
   };
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(c.command.params ?? {})) {
+  for (const [k, v] of Object.entries(commandFor(c, ctx.value).params ?? {})) {
     const x = fill(v);
     if (x === undefined || x === null || x === '') continue;
     out[k] = x;

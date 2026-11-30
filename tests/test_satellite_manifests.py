@@ -25,8 +25,11 @@ from cyberpunk_computer.satellite_manifests import (
     DEFAULT_DIR,
     ManifestRegistry,
     SatelliteHistory,
+    control_visible,
     encode_history_value,
+    fill_params,
     get_registry,
+    option_command,
     set_registry,
     signal_name,
     validate_manifest,
@@ -92,40 +95,110 @@ def test_airmate_manifest_covers_the_heater():
         "UART rx error", "ESP lost"]
     ctl = {c["id"]: c for c in AIRMATE["controls"]}
     assert ctl["setpoint"]["min"] == -5 and ctl["setpoint"]["max"] == 40 and ctl["setpoint"]["step"] == 0.5
-    assert ctl["manual"]["advanced"] and ctl["manual"]["confirm"]
+    assert [o["value"] for o in ctl["mode"]["options"]] == ["auto", "off", "manual"]
+    assert ctl["mode"]["value"] == "op"
+    manual = ctl["mode"]["options"][2]
+    assert manual["confirm"] and manual["command"]["params"]["heat"] == 0
+    assert ctl["heat"]["min"] == 0 and ctl["heat"]["max"] == 100 and ctl["heat"]["step"] == 5
+    assert "fan" in ctl["fan"]["hint"]
+    assert not any(c.get("advanced") for c in AIRMATE["controls"]
+                   if c["id"] not in ("display", "bright"))
+    assert {"manual", "local"}.isdisjoint(ctl)
+    assert {"mode", "setpoint", "heat", "fan", "usb"} <= set(AIRMATE["overview"]["controls"])
     assert {c["command"]["name"] for c in AIRMATE["controls"]} == {
-        "airmate_set", "airmate_local", "airmate_display", "airmate_status"}
+        "airmate_set", "airmate_display", "airmate_status"}
 
 
-def test_manifest_commands_build_with_the_real_builders():
-    """Every control, filled with its defaults/options, is a valid car command."""
-    from cyberpunk_computer.api.commands import build_command
+def _visible_ids(telemetry):
+    return [c["id"] for c in AIRMATE["controls"] if control_visible(c, AIRMATE, telemetry)]
 
-    def fill(v, value, fields):
-        if v == "$sat_id":
-            return 301
-        if v == "$value":
-            return value
-        if isinstance(v, str) and v.startswith("$field."):
-            return fields[v[7:]]
-        return v
 
+def test_airmate_controls_follow_the_mode():
+    always = ["refresh", "mode", "usb", "display", "bright"]
+    assert _visible_ids(dict(STATUS, op="auto")) == always[:2] + ["setpoint"] + always[2:]
+    assert _visible_ids(dict(STATUS, op="manual")) == always[:2] + ["heat", "fan"] + always[2:]
+    assert _visible_ids(dict(STATUS, op="off")) == always
+    # unknown mode (no telemetry yet, unknown or wrong-typed value): nothing conditional
+    no_op = {k: v for k, v in STATUS.items() if k != "op"}
+    for tel in ({}, no_op, dict(STATUS, op="standby"), dict(STATUS, op=1)):
+        assert _visible_ids(tel) == always
+
+
+def test_visibility_clauses_in_not_in_and_lists():
+    m = _manifest()
+    ctl = {"id": "x", "label": "X", "type": "button", "command": {"name": "airmate_status"}}
+    ctl["visible_when"] = {"metric": "op", "not_in": ["off"]}
+    assert control_visible(ctl, m, {"op": "auto"}) and not control_visible(ctl, m, {"op": "off"})
+    assert not control_visible(ctl, m, {})                       # unknown: hidden even for not_in
+    ctl["visible_when"] = [{"metric": "op", "in": ["auto", "manual"]}, {"metric": "usb", "in": [True]}]
+    assert control_visible(ctl, m, {"op": "auto", "usb": True})
+    assert not control_visible(ctl, m, {"op": "auto", "usb": False})
+    assert not control_visible(ctl, m, {"op": "auto"})
+    ctl["visible_when"] = {"metric": "err", "in": [0]}            # absent key reads as its default
+    assert control_visible(ctl, m, {}) and not control_visible(ctl, m, {"err": 4})
+
+
+def test_fill_params_placeholders():
+    mode = next(c for c in AIRMATE["controls"] if c["id"] == "mode")
+    cmd = option_command(mode, "manual")
+    assert fill_params(cmd, AIRMATE, sat_id=301, value="manual", telemetry={"fan": False}) == {
+        "sat_id": 301, "mode": "manual", "heat": 0, "fan": False}
+    assert fill_params(cmd, AIRMATE, sat_id=301, value="manual", telemetry={})["fan"] is True
+    assert fill_params(cmd, AIRMATE, sat_id=301, telemetry={"fan": "yes"})["fan"] is True
+    assert option_command(mode, "auto") is mode["command"]
+    plain = {"name": "x", "params": {"a": "$metric.t", "b": "$metric.sp", "c": "$field.f"}}
+    assert fill_params(plain, AIRMATE, sat_id=1, telemetry={"t": 20.5}, fields={"f": ""}) == {"a": 20.5}
+
+
+MODE_STATES = {
+    "auto": dict(STATUS, op="auto", mode="L", h=40, fan=True),
+    "manual": dict(STATUS, op="manual", mode="R", man=True, h=0, fan=False),
+    "off": dict(STATUS, op="off", mode="L", th=False, h=0, fan=False),
+    "unknown": {k: v for k, v in STATUS.items() if k not in ("op", "fan")},
+}
+
+
+def _control_values(ctl):
+    if ctl["type"] == "enum":
+        return [o["value"] for o in ctl["options"]]
+    if ctl["type"] == "switch":
+        return [True, False]
+    if ctl["type"] == "number":
+        n = int(round((ctl["max"] - ctl["min"]) / ctl["step"]))
+        return sorted({round(ctl["min"] + i * ctl["step"], 6) for i in range(n + 1)}
+                      | {ctl.get("default", ctl["min"])})
+    return [None]
+
+
+@pytest.mark.parametrize("state", sorted(MODE_STATES))
+def test_manifest_commands_build_with_the_real_builders(state):
+    """Every control visible in every mode, with every value, is a valid car command."""
+    from cyberpunk_computer.api.commands import airmate_payloads, build_command
+
+    tel = MODE_STATES[state]
+    built = 0
     for ctl in AIRMATE["controls"]:
-        if ctl["type"] == "enum":
-            values = [o["value"] for o in ctl["options"]]
-        elif ctl["type"] == "switch":
-            values = [True, False]
-        elif ctl["type"] == "number":
-            values = [ctl["min"], ctl["max"]]
-        else:
-            values = [None]
+        if not control_visible(ctl, AIRMATE, tel):
+            continue
         fields = {f["id"]: f.get("default") for f in ctl.get("fields", [])}
         if "text" in fields:
             fields["text"] = "HI"
-        for value in values:
-            params = {k: fill(v, value, fields) for k, v in ctl["command"].get("params", {}).items()}
-            params = {k: v for k, v in params.items() if v not in (None, "")}
-            build_command(ctl["command"]["name"], params)   # raises CommandError when wrong
+        for value in _control_values(ctl):
+            cmd = option_command(ctl, value) if ctl["type"] == "enum" else ctl["command"]
+            params = fill_params(cmd, AIRMATE, sat_id=301, value=value, fields=fields, telemetry=tel)
+            build_command(cmd["name"], params)   # raises CommandError when wrong
+            built += 1
+            if ctl["id"] == "mode" and value == "manual":
+                # enters manual safely: heater 0 %, fan as it is (on when unknown)
+                assert airmate_payloads(params) == [
+                    {"a": "manual", "heat": 0, "fan": tel.get("fan", True)}]
+            if ctl["id"] == "mode" and value == "auto":
+                assert airmate_payloads(params) == [{"a": "auto"}]   # set-point kept
+            if ctl["id"] == "heat":
+                assert airmate_payloads(params) == [{"a": "manual", "heat": value}]
+            if ctl["id"] == "fan":
+                assert airmate_payloads(params) == [{"a": "manual", "fan": value}]
+    assert built > 0
 
 
 # ── validation ──────────────────────────────────────────────────────────────
@@ -146,6 +219,22 @@ def test_manifest_commands_build_with_the_real_builders():
     (lambda m: m["controls"][1]["command"].update(name="no_such_cmd"), "unknown car command"),
     (lambda m: m["notes"].append({"when": {"key": "zz", "eq": 1}, "text": "x"}), "unknown metric"),
     (lambda m: m.update(health={"key": "t"}), "health"),
+    (lambda m: m["controls"][2].update(visible_when={"metric": "zz", "in": ["auto"]}),
+     "unknown metric 'zz'"),
+    (lambda m: m["controls"][2].update(visible_when={"metric": "op", "in": ["standby"]}),
+     "not a valid value of metric 'op'"),
+    (lambda m: m["controls"][2].update(visible_when=[{"metric": "usb", "not_in": [1]}]),
+     "not a valid value of metric 'usb'"),
+    (lambda m: m["controls"][2].update(visible_when={"metric": "t", "in": ["warm"]}),
+     "not a valid value of metric 't'"),
+    (lambda m: m["controls"][2].update(visible_when={"metric": "op", "in": ["auto"],
+                                                     "not_in": ["off"]}), "exactly one of"),
+    (lambda m: m["controls"][2].update(visible_when=[]), "at least one clause"),
+    (lambda m: m["controls"][1]["options"][2]["command"]["params"].update(fan={"$metric": "zz"}),
+     "$metric.zz names no metric"),
+    (lambda m: m["controls"][1]["options"][2]["command"].update(name="no_such_cmd"),
+     "unknown car command"),
+    (lambda m: m["controls"][1]["command"]["params"].update(x="$metric.nope"), "names no metric"),
 ])
 def test_validation_rejects(mutate, needle):
     m = _manifest()

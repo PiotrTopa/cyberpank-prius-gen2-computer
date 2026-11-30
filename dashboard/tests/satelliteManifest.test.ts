@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  activeNotes, buildParams, chartDomain, clampStep, controlValue, decodeBits, fieldDefaults, fieldValid, formatMetric,
+  activeNotes, buildParams, chartDomain, clampStep, commandFor, confirmFor, controlValue, controlVisible, decodeBits, fieldDefaults, fieldValid, formatMetric,
   formatValue, historyLabel, historyMetrics, manifestFor, metricByKey, metricTone, showOnOverview,
   staleReason, typedValue, type Manifest,
 } from '../src/lib/satelliteManifest.ts';
@@ -87,16 +87,58 @@ test('controls: current values and command params', () => {
   assert.deepEqual(buildParams(control('usb'), { satId: 301, value: true }), { sat_id: 301, usb: true });
   assert.deepEqual(buildParams(control('setpoint'), { satId: 301, value: 22 }), { sat_id: 301, setpoint: 22 });
   assert.deepEqual(buildParams(control('refresh'), { satId: 301 }), { sat_id: 301 });
-  const manual = control('manual');
-  assert.ok(manual.advanced && manual.confirm);
-  assert.deepEqual(buildParams(manual, { satId: 301, fields: fieldDefaults(manual) }),
-    { sat_id: 301, mode: 'manual', heat: 0, fan: true });
+  assert.deepEqual(buildParams(control('heat'), { satId: 301, value: 35 }), { sat_id: 301, mode: 'manual', heat: 35 });
+  assert.deepEqual(buildParams(control('fan'), { satId: 301, value: false }), { sat_id: 301, mode: 'manual', fan: false });
+  assert.deepEqual(fieldDefaults(control('display')), { text: '', bright: 4 });
   // empty text drops the param (brightness only)
   const disp = control('display');
   assert.deepEqual(buildParams(disp, { satId: 301, fields: { text: '', bright: 3 } }),
     { sat_id: 301, bright: 3 });
   assert.deepEqual(buildParams(disp, { satId: 301, fields: { text: 'HI', bright: 3 } }),
     { sat_id: 301, text: 'HI', bright: 3 });
+});
+
+test('mode switch: Auto / Off / Manual with per-option command and confirm', () => {
+  const mode = control('mode');
+  assert.deepEqual(mode.options!.map((o) => o.label), ['Auto', 'Off', 'Manual']);
+  assert.equal(confirmFor(mode, 'auto'), undefined);
+  assert.equal(confirmFor(mode, 'off'), undefined);
+  assert.match(confirmFor(mode, 'manual') ?? '', /0 %/);
+  assert.equal(commandFor(mode, 'auto'), mode.command);
+  assert.equal(commandFor(mode, 'manual').name, 'airmate_set');
+  const ctx = { satId: 301, manifest: m };
+  // Auto keeps the set-point (none sent); Manual starts at heater 0 %, fan as it is (on when unknown)
+  assert.deepEqual(buildParams(mode, { ...ctx, value: 'auto', telemetry: tel }), { sat_id: 301, mode: 'auto' });
+  assert.deepEqual(buildParams(mode, { ...ctx, value: 'manual', telemetry: { ...tel, fan: false } }),
+    { sat_id: 301, mode: 'manual', heat: 0, fan: false });
+  assert.deepEqual(buildParams(mode, { ...ctx, value: 'manual', telemetry: { ...tel, fan: true } }),
+    { sat_id: 301, mode: 'manual', heat: 0, fan: true });
+  assert.deepEqual(buildParams(mode, { ...ctx, value: 'manual', telemetry: {} }),
+    { sat_id: 301, mode: 'manual', heat: 0, fan: true });
+  assert.deepEqual(buildParams(mode, { satId: 301, value: 'manual' }),     // no telemetry context: default
+    { sat_id: 301, mode: 'manual', heat: 0, fan: true });
+});
+
+test('visible_when: the control set follows op; unknown op shows nothing conditional', () => {
+  const ids = (t: Record<string, unknown>) => m.controls!.filter((c) => controlVisible(c, m, t)).map((c) => c.id);
+  const always = ['refresh', 'mode', 'usb', 'display', 'bright'];
+  assert.deepEqual(ids({ ...tel, op: 'auto' }), ['refresh', 'mode', 'setpoint', 'usb', 'display', 'bright']);
+  assert.deepEqual(ids({ ...tel, op: 'manual' }), ['refresh', 'mode', 'heat', 'fan', 'usb', 'display', 'bright']);
+  assert.deepEqual(ids({ ...tel, op: 'off' }), always);
+  const { op: _op, ...noOp } = tel;
+  void _op;
+  for (const t of [{}, noOp, { ...tel, op: 'standby' }, { ...tel, op: 1 }]) assert.deepEqual(ids(t), always);
+  // overview controls include the mode-dependent ones; nothing manual left under Advanced
+  assert.deepEqual(m.overview!.controls, ['mode', 'setpoint', 'heat', 'fan', 'usb']);
+  assert.deepEqual(m.controls!.filter((c) => c.advanced).map((c) => c.id), ['display', 'bright']);
+  // generic: not_in, lists ANDed, defaults of absent keys
+  const c = { id: 'x', label: 'X', type: 'button' as const, command: { name: 'x' } };
+  assert.ok(controlVisible({ ...c, visible_when: { metric: 'op', not_in: ['off'] } }, m, tel));
+  assert.ok(!controlVisible({ ...c, visible_when: { metric: 'op', not_in: ['off'] } }, m, {}));
+  const both = { ...c, visible_when: [{ metric: 'op', in: ['auto'] }, { metric: 'usb', in: [true] }] };
+  assert.ok(!controlVisible(both, m, tel) && controlVisible(both, m, { ...tel, usb: true }));
+  assert.ok(controlVisible({ ...c, visible_when: { metric: 'err', in: [0] } }, m, {}));
+  assert.ok(!controlVisible({ ...c, visible_when: { metric: 'nope', in: [0] } }, m, tel));
 });
 
 test('number clamp/step and field validation', () => {

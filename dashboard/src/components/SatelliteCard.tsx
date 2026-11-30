@@ -14,7 +14,8 @@ import type { SatelliteNode } from '../types';
 import { cx, fmtAge } from '../lib/format';
 import { sendCommand } from '../lib/api';
 import {
-  activeNotes, buildParams, chartDomain, clampStep, controlValue, fieldDefaults, fieldValid, formatValue, historyLabel,
+  activeNotes, buildParams, chartDomain, clampStep, commandFor, confirmFor, controlValue, controlVisible, fieldDefaults,
+  fieldValid, formatValue, historyLabel,
   manifestFor, metricByKey, metricTone, showOnOverview, staleReason, typedValue,
   type Manifest, type ManifestControl, type ManifestField, type ManifestMetric, type ManifestTone, type Scalar,
 } from '../lib/satelliteManifest';
@@ -193,15 +194,19 @@ function Control({ c, n, m, t, busy, run, compact }: {
   const isBusy = busy === key;
 
   const send = async (value?: unknown) => {
-    const ok = await run(key, c.command.name, buildParams(c, { satId: n.device_id, value, fields }));
+    const ok = await run(key, commandFor(c, value).name,
+      buildParams(c, { satId: n.device_id, value, fields, manifest: m, telemetry: t }));
     setConfirming(null);
     return ok;
   };
-  // Controls with `confirm` ask inline first (two-step, like forget/revoke).
-  const ask = (value?: Scalar) => (c.confirm ? setConfirming(value ?? 'go') : void send(value));
+  // Controls (or enum options) with `confirm` ask inline first (two-step, like forget/revoke).
+  const ask = (value?: Scalar) => (confirmFor(c, value) ? setConfirming(value ?? 'go') : void send(value));
+  const hint = c.hint && c.type !== 'button' && (
+    <span className="text-[0.6rem] text-slate-600 normal-case">{c.hint}</span>
+  );
   const confirmBar = confirming != null && (
     <div className="flex flex-col gap-1.5 border border-hud-amber/40 p-2">
-      <span className="text-[0.65rem] text-hud-amber">{c.confirm}</span>
+      <span className="text-[0.65rem] text-hud-amber">{confirmFor(c, confirming === 'go' ? undefined : confirming)}</span>
       <div className="flex gap-2">
         <Btn tone="amber" active className="flex-1 py-1" disabled={isBusy}
           onClick={() => void send(confirming === 'go' ? undefined : confirming)}>Confirm</Btn>
@@ -219,6 +224,7 @@ function Control({ c, n, m, t, busy, run, compact }: {
         <Segmented<string> value={opts.some(([v]) => v === cur) ? cur : null} options={opts}
           tone={tone(c.tone) ?? 'green'} disabled={isBusy}
           onChange={(v) => ask(c.options?.find((o) => String(o.value) === v)?.value)} />
+        {hint}
         {confirmBar}
       </div>
     );
@@ -234,6 +240,7 @@ function Control({ c, n, m, t, busy, run, compact }: {
               disabled={isBusy} onChange={(v) => ask(v === 'on')} />
           </div>
         </div>
+        {hint}
         {confirmBar}
       </div>
     );
@@ -261,6 +268,7 @@ function Control({ c, n, m, t, busy, run, compact }: {
               onClick={async () => { if (await send(clampStep(c, val))) setDraft(null); }}>Set</Btn>
           </div>
         </div>
+        {hint}
         {confirmBar}
       </div>
     );
@@ -306,7 +314,8 @@ export function SatelliteCard({ n, m, now, busy, run, variant = 'full', classNam
   const stateMetric = metricByKey(m, m.overview?.state);
   const stateVal = stateMetric ? typedValue(stateMetric, t) : undefined;
   const stateTone: Tone = (stateMetric && tone(metricTone(stateMetric, stateVal))) ?? 'dim';
-  const controls = m.controls ?? [];
+  // visible_when follows the telemetry (e.g. the heater's mode `op`): the control set changes with it
+  const controls = (m.controls ?? []).filter((c) => controlVisible(c, m, t));
   const headerCtl = controls.filter((c) => c.placement === 'header');
   const bodyCtl = controls.filter((c) => c.placement !== 'header' && !c.advanced
     && (!overview || (m.overview?.controls ?? []).includes(c.id)));
@@ -345,7 +354,7 @@ export function SatelliteCard({ n, m, now, busy, run, variant = 'full', classNam
             const k = `sat:${n.device_id}:${c.id}`;
             return (
               <Btn key={c.id} className="px-2 py-0.5 text-[0.6rem]" disabled={busy === k} title={c.hint ?? `${c.label} · ${c.command.name}`}
-                onClick={() => run(k, c.command.name, buildParams(c, { satId: n.device_id }))}>
+                onClick={() => run(k, c.command.name, buildParams(c, { satId: n.device_id, manifest: m, telemetry: t }))}>
                 {c.icon ? <HIcon size={11} /> : c.label}
               </Btn>
             );

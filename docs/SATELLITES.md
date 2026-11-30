@@ -547,7 +547,11 @@ satellite needs a manifest, not UI code.
 - **Dashboard.** The Satellites view (System tab) shows the full card for every
   node with a manifest: readings, controls, history chart (metric and range
   pickers), Details, and the advanced controls behind a toggle with the
-  manifest's warning (controls with `confirm` ask inline first). The Overview
+  manifest's warning (controls with `confirm` ask inline first; an enum option
+  may carry its own command and confirm). Controls with `visible_when` follow
+  the telemetry (the heater's Auto / Off / Manual switch shows the set-point in
+  auto, heater duty and PTC fan in manual) and stay hidden while the value is
+  unknown. The Overview
   page shows a compact card (hero, state chip, `overview.controls`, primary
   metrics, 6 h sparklines of `overview.charts`) while the node is online or was
   heard from within 5 min; stale readings are greyed.

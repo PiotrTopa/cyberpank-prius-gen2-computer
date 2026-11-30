@@ -69,6 +69,11 @@ def signal_name(sat_id: int, key: str) -> str:
 def _placeholders(value: Any) -> Iterable[str]:
     if isinstance(value, str) and value.startswith("$"):
         yield value
+    elif isinstance(value, dict) and "$metric" in value:
+        # {"$metric": key, "default": v}: current value with a fallback
+        yield f"$metric.{value['$metric']}" if isinstance(value["$metric"], str) else "$metric."
+        if set(value) - {"$metric", "default"}:
+            yield "$metric{...}"
     elif isinstance(value, dict):
         for v in value.values():
             yield from _placeholders(v)
@@ -77,12 +82,110 @@ def _placeholders(value: Any) -> Iterable[str]:
             yield from _placeholders(v)
 
 
+def _value_fits(metric: Mapping[str, Any], v: Any) -> bool:
+    """Can ``v`` be a (raw) value of ``metric``? (visibility clauses)"""
+    kind = metric.get("kind")
+    if kind == "enum":
+        return any(isinstance(o, dict) and o.get("value") == v and type(o.get("value")) is type(v)
+                   for o in metric.get("options") or ())
+    if kind == "bool":
+        return isinstance(v, bool)
+    if isinstance(v, bool):
+        return False
+    if kind == "number":
+        return isinstance(v, (int, float))
+    if kind == "bitmask":
+        return isinstance(v, int)
+    return isinstance(v, str)
+
+
+def visibility_clauses(ctl: Mapping[str, Any]) -> List[Any]:
+    """The ``visible_when`` clauses of a control (a single clause or a list; [] = always)."""
+    vw = ctl.get("visible_when")
+    if vw is None:
+        return []
+    return list(vw) if isinstance(vw, list) else [vw]
+
+
+def control_visible(ctl: Mapping[str, Any], m: Mapping[str, Any], telemetry: Mapping[str, Any]) -> bool:
+    """Is a control shown for this telemetry? (reference for the dashboard)
+
+    Every clause must hold; a metric whose value is unknown (absent without a
+    default, or of the wrong type) hides the control.
+    """
+    metrics = {met.get("key"): met for met in m.get("metrics") or ()}
+    for c in visibility_clauses(ctl):
+        met = metrics.get(c.get("metric"))
+        if met is None:
+            return False
+        v = telemetry.get(met["key"], met.get("default"))
+        if v is None or not _value_fits(met, v):
+            return False
+        if "in" in c and not any(v == x and type(v) is type(x) for x in c["in"]):
+            return False
+        if "not_in" in c and any(v == x and type(v) is type(x) for x in c["not_in"]):
+            return False
+    return True
+
+
+def option_command(ctl: Mapping[str, Any], value: Any) -> Mapping[str, Any]:
+    """Command of an enum control for ``value``: the option's own, else the control's."""
+    for o in ctl.get("options") or ():
+        if isinstance(o, dict) and o.get("value") == value and "command" in o:
+            return o["command"]
+    return ctl["command"]
+
+
+def fill_params(command: Mapping[str, Any], m: Mapping[str, Any], *, sat_id: int,
+                value: Any = None, fields: Optional[Mapping[str, Any]] = None,
+                telemetry: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Command params with placeholders filled (reference for the dashboard).
+
+    ``$sat_id``, ``$value``, ``$field.<id>``, ``$metric.<key>`` and
+    ``{"$metric": key, "default": v}``; a placeholder that resolves to None or
+    "" drops the param.
+    """
+    metrics = {met.get("key"): met for met in m.get("metrics") or ()}
+    tel = telemetry or {}
+
+    def metric_value(key: str) -> Any:
+        met = metrics.get(key)
+        if met is None:
+            return None
+        v = tel.get(key, met.get("default"))
+        return v if v is not None and _value_fits(met, v) else None
+
+    def fill(v: Any) -> Any:
+        if v == "$sat_id":
+            return sat_id
+        if v == "$value":
+            return value
+        if isinstance(v, str) and v.startswith("$field."):
+            return (fields or {}).get(v[7:])
+        if isinstance(v, str) and v.startswith("$metric."):
+            return metric_value(v[8:])
+        if isinstance(v, dict) and "$metric" in v:
+            cur = metric_value(v["$metric"])
+            return cur if cur is not None else v.get("default")
+        return v
+
+    out: Dict[str, Any] = {}
+    for k, v in (command.get("params") or {}).items():
+        x = fill(v)
+        if x is None or x == "":
+            continue
+        out[k] = x
+    return out
+
+
 def validate_manifest(m: Any, known_commands: Optional[Iterable[str]] = None) -> List[str]:
     """Problems found in a manifest (empty list = usable).
 
     Checks what the JSON Schema cannot: unique keys/ids, references between
-    sections (overview, health, notes, control values), command placeholders
-    and, with ``known_commands``, that every command exists on this car.
+    sections (overview, health, notes, control values, ``visible_when``
+    metrics and values), command placeholders (also of enum options with
+    their own command) and, with ``known_commands``, that every command
+    exists on this car.
     """
     errs: List[str] = []
     if not isinstance(m, dict):
@@ -196,6 +299,31 @@ def validate_manifest(m: Any, known_commands: Optional[Iterable[str]] = None) ->
             errs.append(f"{where}: value refers to unknown metric '{ctl['value']}'")
         if ctype == "enum" and not ctl.get("options"):
             errs.append(f"{where}: enum needs options")
+        vw = ctl.get("visible_when")
+        if vw is not None:
+            clauses = visibility_clauses(ctl)
+            if not clauses:
+                errs.append(f"{where}: visible_when needs at least one clause")
+            for j, c in enumerate(clauses):
+                cw = f"{where}: visible_when[{j}]"
+                if not isinstance(c, dict):
+                    errs.append(f"{cw} is not an object")
+                    continue
+                met = keys.get(c.get("metric"))
+                if met is None:
+                    errs.append(f"{cw}: unknown metric '{c.get('metric')}'")
+                    continue
+                ops = [k for k in ("in", "not_in") if k in c]
+                if len(ops) != 1 or set(c) - {"metric", "in", "not_in"}:
+                    errs.append(f"{cw}: needs metric and exactly one of in / not_in")
+                    continue
+                vals = c[ops[0]]
+                if not isinstance(vals, list) or not vals:
+                    errs.append(f"{cw}: {ops[0]} must be a non-empty list")
+                    continue
+                for v in vals:
+                    if not _value_fits(met, v):
+                        errs.append(f"{cw}: {v!r} is not a valid value of metric '{met['key']}'")
         if ctype == "number" and not all(isinstance(ctl.get(k), (int, float)) for k in ("min", "max")):
             errs.append(f"{where}: number needs min and max")
         fields = ctl.get("fields") or []
@@ -213,29 +341,39 @@ def validate_manifest(m: Any, known_commands: Optional[Iterable[str]] = None) ->
                     re.compile(f["pattern"])
                 except re.error as exc:
                     errs.append(f"{where}: field '{f['id']}' pattern: {exc}")
-        cmd = ctl.get("command")
-        if not isinstance(cmd, dict) or not isinstance(cmd.get("name"), str) \
-                or not COMMAND_RE.match(cmd["name"]):
-            errs.append(f"{where}: command.name missing")
-            continue
-        if known is not None and cmd["name"] not in known:
-            errs.append(f"{where}: unknown car command '{cmd['name']}'")
-        params = cmd.get("params", {})
-        if not isinstance(params, dict):
-            errs.append(f"{where}: command.params must be an object")
-            continue
-        for ph in _placeholders(params):
-            if ph == "$sat_id":
+        cmds = [(where, ctl.get("command"))]
+        for o in ctl.get("options") or ():
+            if isinstance(o, dict) and "command" in o:
+                if ctype != "enum":
+                    errs.append(f"{where}: only enum options have a command")
+                cmds.append((f"{where} option {o.get('value')!r}", o["command"]))
+        for cw, cmd in cmds:
+            if not isinstance(cmd, dict) or not isinstance(cmd.get("name"), str) \
+                    or not COMMAND_RE.match(cmd["name"]):
+                errs.append(f"{cw}: command.name missing")
                 continue
-            if ph == "$value":
-                if ctype == "button":
-                    errs.append(f"{where}: a button has no $value")
+            if known is not None and cmd["name"] not in known:
+                errs.append(f"{cw}: unknown car command '{cmd['name']}'")
+            params = cmd.get("params", {})
+            if not isinstance(params, dict):
+                errs.append(f"{cw}: command.params must be an object")
                 continue
-            if ph.startswith("$field."):
-                if ph[7:] not in fids:
-                    errs.append(f"{where}: {ph} names no field")
-                continue
-            errs.append(f"{where}: unknown placeholder {ph}")
+            for ph in _placeholders(params):
+                if ph == "$sat_id":
+                    continue
+                if ph == "$value":
+                    if ctype == "button":
+                        errs.append(f"{cw}: a button has no $value")
+                    continue
+                if ph.startswith("$field."):
+                    if ph[7:] not in fids:
+                        errs.append(f"{cw}: {ph} names no field")
+                    continue
+                if ph.startswith("$metric."):
+                    if ph[8:] not in keys:
+                        errs.append(f"{cw}: {ph} names no metric")
+                    continue
+                errs.append(f"{cw}: unknown placeholder {ph}")
     for ref in ov.get("controls") or []:
         if ref not in ids:
             errs.append(f"overview refers to unknown control '{ref}'")
