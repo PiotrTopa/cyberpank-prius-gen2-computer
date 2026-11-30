@@ -1,10 +1,10 @@
 {
   "airmate.v1.json": {
-    "source": "prius-airmate-satellite@438cca1",
-    "sha256": "638b22303df2ed90cb3b78f1555a3715acb325c9a8100b314b9263c34c46e938"
+    "source": "prius-airmate-satellite@79d6e32",
+    "sha256": "6645f9c80a92d1a350e2ec7ca7ae7d0ddb24480a9729ab03c1f36fd382fe5140"
   },
   "schema.json": {
-    "source": "prius-airmate-satellite@438cca1",
+    "source": "prius-airmate-satellite@79d6e32",
     "sha256": "7ccd14f708fd126a1959fe06add6dab9696aedec71ddab9508f299d7ac8e5840"
   }
 }
