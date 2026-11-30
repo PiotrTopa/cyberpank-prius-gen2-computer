@@ -568,3 +568,34 @@ def test_central_noop_for_transports_without_it(kc):
     reg.tick()
     reg.pair_open(30)
     reg.tick()
+
+
+def test_ble_auth_stores_address_and_tells_bled_the_enrolled_addresses(kc):
+    class EnrolledTransport(FakeTransport):
+        def __init__(self):
+            super().__init__("ble")
+            self.enrolled = []
+
+        def set_enrolled(self, addresses=()):
+            self.enrolled.append(list(addresses))
+
+    with kc.transaction():
+        blob = kc.new_satellite("airmate", "ble")               # scanner: no address yet
+        kc.new_satellite("door", "ble", ble_role="beacon", address="AA:BB:CC:DD:EE:B1")
+    t = EnrolledTransport()
+    store, reg, clock = make(kc, {"ble": t})
+    reg.tick()
+    assert t.enrolled == [["AA:BB:CC:DD:EE:B1"]]
+    handshake(t, reg, "AC:EB:E6:1A:59:CA", blob)
+    sat_id = blob["sat_id"]
+    assert store.state.satellites.nodes[sat_id].authenticated
+    assert Keychain(kc.directory).get(sat_id)["address"] == "AC:EB:E6:1A:59:CA"   # persisted
+    assert t.enrolled[-1] == ["AA:BB:CC:DD:EE:B1", "AC:EB:E6:1A:59:CA"]
+    n = len(t.enrolled)
+    t.down("AC:EB:E6:1A:59:CA")
+    clock.advance(5)
+    reg.tick()
+    handshake(t, reg, "AC:EB:E6:1A:59:CA", blob)                # same address: no rewrite
+    clock.advance(5)
+    reg.tick()
+    assert len(t.enrolled) == n

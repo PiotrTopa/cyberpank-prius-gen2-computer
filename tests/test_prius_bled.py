@@ -160,6 +160,7 @@ class FakeRadio(bled.Radio):
         self.discovery_ok = True
         self.connects = {}           # path -> done callback
         self.writes = []             # (path, chunks)
+        self.removed = []            # remove_bond calls
 
     def set_central_discovery(self, on):
         self.discovery.append(on)
@@ -190,6 +191,9 @@ class FakeRadio(bled.Radio):
 
     def disconnect(self, path):
         self.disconnected.append(path)
+
+    def remove_bond(self, path):
+        self.removed.append(path)
 
     def device_info(self, path):
         return self.infos.get(path, {})
@@ -646,3 +650,108 @@ def test_pairing_allowed_only_for_window_or_enrolled_beacon(core):
     assert core.pairing_allowed(BEACON) is False       # central off: no exception
     core.handle_line('{"cmd":"pairable","seconds":60}')
     assert core.pairing_allowed(OTHER) is True         # the pairing window admits anyone
+
+
+# --- bond self-heal ---------------------------------------------------------------------
+
+SAT = "AA:BB:CC:DD:EE:01"
+
+
+def _failed_connect(core, path=DEV, bonded=True, held=1.0, addr=SAT):
+    core.on_connected(path, {"addr": addr, "bonded": bonded, "uuids": []})
+    core.clock.t += held
+    core.on_disconnected(path)
+
+
+def test_parse_enrolled():
+    c = bled.parse_command('{"cmd":"enrolled","addresses":["aa:bb:cc:dd:ee:01","AA:BB:CC:DD:EE:01"]}')
+    assert (c.name, c.addresses) == ("enrolled", ("AA:BB:CC:DD:EE:01",))
+    with pytest.raises(bled.ProtocolError, match="list"):
+        bled.parse_command('{"cmd":"enrolled","addresses":"x"}')
+    with pytest.raises(bled.ProtocolError, match="bad address"):
+        bled.parse_command('{"cmd":"enrolled","addresses":["nope"]}')
+
+
+def test_heal_after_repeated_encryption_failures_of_enrolled_satellite(core):
+    assert core.handle_line(json.dumps({"cmd": "enrolled", "addresses": [SAT]}))["ok"]
+    _failed_connect(core)
+    assert core.radio.removed == [] and not core.heal_grants      # one failure: wait
+    core.clock.t += 5
+    _failed_connect(core)
+    assert core.radio.removed == [DEV]                             # stale bond removed
+    assert SAT in core.heal_grants and core.radio.pairable[-1] is True
+    assert core.pairing_allowed(DEV) and not core.pairing_allowed(DEV2)
+    assert not core.pairing                                         # no pairing window for everybody
+    assert core.effective_flags() & bled.FLAG_PAIRING == 0
+    (heal,) = evs(core, "heal")
+    assert heal == {"ev": "heal", "addr": SAT, "fails": 2, "grant_s": bled.HEAL_GRANT_S}
+    assert evs(core, "status")[-1]["heal"] == [SAT]
+    core.scheduler.fire_all()                                      # grant expires
+    assert not core.heal_grants and core.radio.pairable[-1] is False
+    assert evs(core, "status")[-1]["heal"] == []
+
+
+def test_heal_ignores_unenrolled_unbonded_long_and_working_links(core):
+    core.handle_line(json.dumps({"cmd": "enrolled", "addresses": [SAT]}))
+    for _ in range(3):
+        _failed_connect(core, path=DEV2, addr="AA:BB:CC:DD:EE:02")   # not enrolled
+        _failed_connect(core, bonded=False)                          # not bonded (pairing refused)
+        _failed_connect(core, held=bled.HEAL_SHORT_S + 1)            # long-lived link
+    # a link that wrote RX proved the bond works and resets the count
+    _failed_connect(core)
+    core.on_connected(DEV, {"addr": SAT, "bonded": True, "uuids": []})
+    core.on_rx(DEV, b"\n", 247)
+    core.on_disconnected(DEV)
+    _failed_connect(core)
+    assert core.radio.removed == [] and evs(core, "heal") == []
+
+
+def test_heal_failures_must_fall_in_window(core):
+    core.handle_line(json.dumps({"cmd": "enrolled", "addresses": [SAT]}))
+    _failed_connect(core)
+    core.clock.t += bled.HEAL_FAIL_WINDOW_S + 1
+    _failed_connect(core)
+    assert core.radio.removed == []
+
+
+def test_heal_rate_limited_per_address(core):
+    core.handle_line(json.dumps({"cmd": "enrolled", "addresses": [SAT]}))
+    _failed_connect(core)
+    _failed_connect(core)
+    assert core.radio.removed == [DEV]
+    core.clock.t += 30
+    _failed_connect(core)
+    _failed_connect(core)
+    assert core.radio.removed == [DEV]                 # within HEAL_RATE_S: no second heal
+    core.clock.t += bled.HEAL_RATE_S
+    _failed_connect(core)
+    _failed_connect(core)
+    assert core.radio.removed == [DEV, DEV]
+
+
+def test_heal_grant_closes_on_repair_and_strays_are_removed(core):
+    core.handle_line(json.dumps({"cmd": "enrolled", "addresses": [SAT]}))
+    _failed_connect(core)
+    _failed_connect(core)
+    assert core.radio.pairable[-1] is True
+    core.on_bonded(DEV2)                               # someone else bonds meanwhile
+    assert core.radio.removed == [DEV, DEV2]
+    core.on_bonded(DEV)                                # the satellite re-paired
+    assert not core.heal_grants and core.radio.pairable[-1] is False
+    core.on_bonded(DEV)                                # second Paired/Bonded signal: ignored
+    assert core.radio.removed == [DEV, DEV2]
+    core.on_bonded(DEV2)                               # no grant open: bonds are not touched
+    assert core.radio.removed == [DEV, DEV2]
+
+
+def test_pairing_window_and_heal_grant_share_pairable(core):
+    core.handle_line(json.dumps({"cmd": "enrolled", "addresses": [SAT]}))
+    core.handle_line('{"cmd":"pairable","seconds":60}')
+    _failed_connect(core)
+    _failed_connect(core)
+    core.on_bonded(DEV2)                               # window open: bonds are allowed
+    assert core.radio.removed == [DEV]
+    core.handle_line('{"cmd":"pairable","seconds":0}')
+    assert core.radio.pairable[-1] is True             # the grant keeps the adapter bondable
+    core.on_bonded(DEV)
+    assert core.radio.pairable[-1] is False

@@ -206,6 +206,7 @@ class SatelliteRegistry:
         self._adv: Optional[Tuple[int, int]] = None
         self._central: Optional[Tuple[bool, Tuple[str, ...]]] = None
         self._central_check = float("-inf")
+        self._enrolled_ble: Optional[Tuple[str, ...]] = None
         self._seeded_ids: set = set()
         self._started = False
 
@@ -774,6 +775,7 @@ class SatelliteRegistry:
         self._offers.pop((link.transport, link.address), None)
         self._backoff.pop((link.transport, link.address), None)
         self._seeded_ids.add(sat_id)
+        self._remember_ble_address(link, sat_id)
         dev = self._find_discovered(link.transport, link.address)
         self._store.dispatch(UpdateSatelliteNodeAction(
             sat_id, seen=True, linked=True, authenticated=True, trusted=True,
@@ -890,6 +892,33 @@ class SatelliteRegistry:
                 out.add(str(entry["address"]).upper())
         return tuple(sorted(out))
 
+    def _remember_ble_address(self, link: _Link, sat_id: int) -> None:
+        """Keep the keychain entry's ``address`` = the BLE address the
+        satellite authenticated from, so prius-bled knows which bonded devices
+        are enrolled satellites (bond self-heal). Trust stays with the Ed25519
+        key; the address is bookkeeping."""
+        if link.transport != TRANSPORT_BLE:
+            return
+        entry = self.keychain.get(sat_id)
+        addr = link.address.upper()
+        if entry is None or str(entry.get("address") or "").upper() == addr:
+            return
+        try:
+            with self.keychain.transaction() as kc:
+                kc.update_entry(sat_id, address=addr)
+            logger.info("Satellite %d: BLE address %s stored in the keychain", sat_id, addr)
+        except Exception:
+            logger.exception("Satellite %d: storing BLE address %s failed", sat_id, addr)
+        self._update_central(force=True)
+
+    def _ble_enrolled_addresses(self) -> Tuple[str, ...]:
+        """Every enrolled BLE satellite with a known address (any role)."""
+        out = set()
+        for entry in self.keychain.entries().values():
+            if entry.get("transport") == TRANSPORT_BLE and entry.get("address"):
+                out.add(str(entry["address"]).upper())
+        return tuple(sorted(out))
+
     def _update_central(self, now: Optional[float] = None, force: bool = False) -> None:
         """Tell the BLE transport to scan for / connect to beacon satellites;
         only on change (the transport re-sends after a bled reconnect)."""
@@ -900,6 +929,13 @@ class SatelliteRegistry:
         if not force and now - self._central_check < CENTRAL_CHECK_S:
             return
         self._central_check = now
+        enrolled = self._ble_enrolled_addresses()
+        if enrolled != self._enrolled_ble:
+            self._enrolled_ble = enrolled
+            try:
+                t.set_enrolled(list(enrolled))
+            except Exception:
+                logger.exception("set_enrolled failed")
         want = (self.central_wanted(), self._beacon_addresses())
         if want != self._central:
             self._central = want

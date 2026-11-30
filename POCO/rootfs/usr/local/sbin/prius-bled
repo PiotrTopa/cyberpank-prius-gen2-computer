@@ -97,6 +97,25 @@ CENTRAL_SIGHTING_EVENT_S = 10  # at most one central "scan" event per 10 s
 CENTRAL_RETRY_S = 5            # ignore sightings of an address this long after a failure/link down
 CENTRAL_SETUP_TIMEOUT_S = 30   # connect + resolve + pair + subscribe
 
+# Bond self-heal (docs/SATELLITES.md "Bond self-heal"). A satellite whose LTK
+# no longer matches ours connects, the encryption fails (the controller drops
+# the link with "MIC failure" when the keys differ; a satellite that lost its
+# bond and tries to pair is refused while we are not bondable) and the link is
+# gone within a second or two, before the satellite's first RX write. BlueZ
+# does not expose the HCI reason on D-Bus (0x3d maps to mgmt "unknown"), so
+# the heuristic is: an *enrolled* satellite address, bonded here, connected
+# for < HEAL_SHORT_S without writing RX, HEAL_FAILS times within
+# HEAL_FAIL_WINDOW_S. Then bled removes our bond for that address and grants
+# it HEAL_GRANT_S to pair again (adapter bondable, agent accepts that address
+# only; a bond any other device makes meanwhile is removed). At most once per
+# HEAL_RATE_S per address.
+HEAL_SHORT_S = 10.0
+HEAL_FAILS = 2
+HEAL_FAIL_WINDOW_S = 120.0
+HEAL_GRANT_S = 60.0
+HEAL_RATE_S = 120.0
+ENROLLED_MAX = 64
+
 MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 
 
@@ -234,7 +253,7 @@ class Command:
     period_s: float = CENTRAL_PERIOD_S
 
 
-COMMANDS = ("send", "disconnect", "scan", "adv", "pairable", "status", "central")
+COMMANDS = ("send", "disconnect", "scan", "adv", "pairable", "status", "central", "enrolled")
 
 
 def parse_command(raw) -> Command:
@@ -303,6 +322,16 @@ def parse_command(raw) -> Command:
                          min(float(CENTRAL_SCAN_MAX_S), float(num("scan_s", CENTRAL_SCAN_S))))
         cmd.period_s = max(cmd.scan_s, min(float(CENTRAL_PERIOD_MAX_S),
                                            float(num("period_s", CENTRAL_PERIOD_S))))
+    elif name == "enrolled":
+        addrs = msg.get("addresses", [])
+        if not isinstance(addrs, list):
+            raise ProtocolError("addresses must be a list")
+        if len(addrs) > ENROLLED_MAX:
+            raise ProtocolError("more than %d addresses" % ENROLLED_MAX)
+        try:
+            cmd.addresses = tuple(sorted({normalise_addr(a) for a in addrs}))
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from None
     return cmd
 
 
@@ -353,6 +382,9 @@ class Radio:
 
     def disconnect(self, path: str) -> None:
         """Device1.Disconnect()."""
+
+    def remove_bond(self, path: str) -> None:
+        """Adapter1.RemoveDevice(): forget the device and its keys (bond)."""
 
     def device_info(self, path: str) -> dict:
         """Device1 properties of ``path`` ({} if unknown)."""
@@ -425,11 +457,22 @@ class BledCore:
         self._sightings: Dict[str, dict] = {}  # addr -> device, since the last central scan event
         self._sighting_timer = None
         self._last_sighting_emit = float("-inf")
+        # bond self-heal (HEAL_*)
+        self.enrolled: Tuple[str, ...] = ()       # enrolled satellite addresses (backend)
+        self._conn_meta: Dict[str, Tuple[float, str, bool]] = {}  # path -> (since, addr, bonded)
+        self._enc_fails: Dict[str, List[float]] = {}   # addr -> clock() of suspect drops
+        self._heal_last: Dict[str, float] = {}         # addr -> clock() of the last heal
+        self.heal_grants: Dict[str, float] = {}        # addr -> clock() deadline
+        self._heal_timers: Dict[str, object] = {}
 
     # -- derived state ------------------------------------------------------
     @property
     def pairing(self) -> bool:
         return self.pairable_until > 0
+
+    def pairable_wanted(self) -> bool:
+        """Adapter1.Pairable: the pairing window, or a self-heal re-pair grant."""
+        return self.pairing or bool(self.heal_grants)
 
     def effective_flags(self) -> int:
         f = self.flags & ~FLAG_PAIRING
@@ -455,6 +498,7 @@ class BledCore:
                 "pairable": self.pairing,
                 "pairable_left": max(0, int(round(self.pairable_until - self.clock()))) if self.pairing else 0,
                 "scanning": self.scanning, "adv": self.adv_info(),
+                "heal": sorted(self.heal_grants),
                 "central": {"enabled": self.central_enabled, "scanning": self.central_scanning,
                             "targets": len(self.central_targets),
                             "links": sum(1 for l in self.links.values() if l.role == ROLE_CENTRAL)}}
@@ -469,6 +513,8 @@ class BledCore:
             addr = addr_from_path(path)
         except ValueError:
             return False
+        if addr in self.heal_grants:
+            return True
         return self.central_enabled and addr in self.central_targets
 
     # -- status -------------------------------------------------------------
@@ -550,6 +596,10 @@ class BledCore:
             self.emit_status(force=True)
         elif cmd.name == "central":
             self.set_central(cmd.enabled, cmd.addresses, cmd.scan_s, cmd.period_s)
+        elif cmd.name == "enrolled":
+            if cmd.addresses != self.enrolled:
+                logger.info("self-heal: %d enrolled satellite address(es)", len(cmd.addresses))
+            self.enrolled = cmd.addresses
         return ack
 
     def _scan_done(self, devices: List[dict]) -> None:
@@ -572,7 +622,7 @@ class BledCore:
             if self.pairing:
                 logger.info("pairing window closed")
             self.pairable_until = 0.0
-            self.radio.set_pairable(False)
+            self.radio.set_pairable(self.pairable_wanted())
         self.refresh_advertisement()
         self.emit_status()
 
@@ -748,7 +798,7 @@ class BledCore:
     def on_radio_reset(self) -> None:
         """bluetoothd (re)appeared: re-apply our radio state from scratch."""
         self._applied_adv = None
-        self.radio.set_pairable(self.pairing)
+        self.radio.set_pairable(self.pairable_wanted())
         self.refresh_advertisement(force=True)
         if self.central_enabled:
             self._central_cycle_start()
@@ -760,6 +810,7 @@ class BledCore:
             self.on_disconnected(path)
         self.pending.clear()
         self.connecting.clear()
+        self._conn_meta.clear()
         self.scanning = False
         self._cancel_central_timer()
         self.central_scanning = False    # enabled stays: on_radio_reset restarts the cycle
@@ -774,12 +825,20 @@ class BledCore:
         connecting to ourselves (central role) is not a peripheral link."""
         if path in self.links or path in self.connecting:
             return
+        try:
+            addr = normalise_addr(info.get("addr") or addr_from_path(path))
+            self._conn_meta[path] = (self.clock(), addr, bool(info.get("bonded")))
+        except ValueError:
+            pass
         if SERVICE_UUID in [str(u).lower() for u in info.get("uuids", ())]:
             self._link_up(path, info)
         else:
             self.pending[path] = info
 
     def on_disconnected(self, path: str) -> None:
+        meta = self._conn_meta.pop(path, None)
+        if meta is not None and path in self.pending:
+            self._suspect_drop(path, *meta)
         self.pending.pop(path, None)
         addr = self.connecting.pop(path, None)
         if addr is not None:
@@ -808,6 +867,9 @@ class BledCore:
             link = self._link_up(path, info, mtu)
             if link is None:
                 return
+            # An RX write needs an encrypted link: the bond works.
+            self._conn_meta.pop(path, None)
+            self._enc_fails.pop(link.addr, None)
         if mtu and int(mtu) != link.mtu:
             link.mtu = int(mtu)
         try:
@@ -818,6 +880,84 @@ class BledCore:
             return
         for line in lines:
             self.emit({"ev": "data", "addr": link.addr, "line": line})
+
+    # -- bond self-heal --------------------------------------------------------
+    def _suspect_drop(self, path: str, since: float, addr: str, bonded: bool) -> None:
+        """A central disconnected before its first RX write. Bonded + short +
+        enrolled = likely failed link encryption (see HEAL_*)."""
+        now = self.clock()
+        held = now - since
+        if not bonded or held >= HEAL_SHORT_S:
+            return
+        if addr not in self.enrolled:
+            logger.debug("self-heal: %s dropped after %.1f s without data (not an enrolled satellite)",
+                         addr, held)
+            return
+        fails = [t for t in self._enc_fails.get(addr, []) if now - t <= HEAL_FAIL_WINDOW_S]
+        fails.append(now)
+        self._enc_fails[addr] = fails
+        logger.warning("self-heal: enrolled satellite %s dropped %.1f s after connecting, before "
+                       "any data, while bonded: link encryption failed? (%d/%d within %.0f s)",
+                       addr, held, len(fails), HEAL_FAILS, HEAL_FAIL_WINDOW_S)
+        if len(fails) >= HEAL_FAILS:
+            self._heal(path, addr, len(fails))
+
+    def _heal(self, path: str, addr: str, fails: int) -> None:
+        now = self.clock()
+        last = self._heal_last.get(addr)
+        if last is not None and now - last < HEAL_RATE_S:
+            logger.info("self-heal: %s healed %.0f s ago; next one allowed after %.0f s",
+                        addr, now - last, HEAL_RATE_S)
+            return
+        self._heal_last[addr] = now
+        self._enc_fails.pop(addr, None)
+        logger.warning("self-heal: removing our bond with enrolled satellite %s (%d failed "
+                       "encryption attempts) and accepting its re-pairing for %.0f s",
+                       addr, fails, HEAL_GRANT_S)
+        self.radio.remove_bond(path)
+        self._grant(addr)
+        self.emit({"ev": "heal", "addr": addr, "fails": fails, "grant_s": HEAL_GRANT_S})
+
+    def _grant(self, addr: str) -> None:
+        old = self._heal_timers.pop(addr, None)
+        if old is not None:
+            self.scheduler.cancel(old)
+        self.heal_grants[addr] = self.clock() + HEAL_GRANT_S
+        self._heal_timers[addr] = self.scheduler.call_later(
+            HEAL_GRANT_S, lambda: self._grant_end(addr, "expired", from_timer=True))
+        self.radio.set_pairable(self.pairable_wanted())
+        self.emit_status()
+
+    def _grant_end(self, addr: str, why: str, from_timer: bool = False) -> None:
+        timer = self._heal_timers.pop(addr, None)
+        if timer is not None and not from_timer:
+            self.scheduler.cancel(timer)
+        if self.heal_grants.pop(addr, None) is None:
+            return
+        logger.info("self-heal: re-pair grant for %s closed (%s)", addr, why)
+        self.radio.set_pairable(self.pairable_wanted())
+        self.emit_status()
+
+    def on_bonded(self, path: str) -> None:
+        """Device1 Paired/Bonded became true (radio callback). Closes the
+        device's re-pair grant; while a grant (and no pairing window) is open,
+        a bond made by anyone else is removed again."""
+        try:
+            addr = addr_from_path(path)
+        except ValueError:
+            return
+        if addr in self.heal_grants:
+            logger.info("self-heal: %s paired again", addr)
+            self._grant_end(addr, "re-paired")
+            return
+        last = self._heal_last.get(addr)
+        if last is not None and self.clock() - last < HEAL_RATE_S + HEAL_GRANT_S:
+            return      # the healed satellite (a second Paired/Bonded signal)
+        if self.heal_grants and not self.pairing and not (
+                self.central_enabled and addr in self.central_targets):
+            logger.warning("self-heal: %s bonded during a re-pair grant for %s (pairing window "
+                           "closed): removing that bond", addr, ", ".join(sorted(self.heal_grants)))
+            self.radio.remove_bond(path)
 
     def _link_up(self, path: str, info: dict, mtu: Optional[int] = None) -> Optional[Link]:
         try:
@@ -1136,9 +1276,10 @@ if dbus is not None:
 
     class Agent(dbus.service.Object):
         """NoInputNoOutput agent: Just Works, accepted only while the pairing
-        window is open or for an enrolled beacon the central role is
-        connecting to (``allowed(device_path)`` = BledCore.pairing_allowed);
-        already-bonded devices may always use our service."""
+        window is open, for an enrolled beacon the central role is connecting
+        to, or for a satellite with a self-heal re-pair grant
+        (``allowed(device_path)`` = BledCore.pairing_allowed); already-bonded
+        devices may always use our service."""
 
         def __init__(self, bus, allowed: Callable[[str], bool], is_bonded: Callable[[str], bool]):
             super().__init__(bus, AGENT_PATH)
@@ -1538,6 +1679,18 @@ class BluezRadio(Radio):
         except dbus.exceptions.DBusException as exc:
             logger.warning("disconnect %s: %s", path, exc.get_dbus_message())
 
+    def remove_bond(self, path: str) -> None:
+        def ok(*_):
+            logger.info("bond removed: %s", path)
+
+        def err(e):
+            logger.warning("RemoveDevice %s: %s", path, e.get_dbus_message())
+        try:
+            dbus.Interface(self._obj(self.adapter_path), ADAPTER_IFACE).RemoveDevice(
+                dbus.ObjectPath(path), reply_handler=ok, error_handler=err)
+        except dbus.exceptions.DBusException as exc:
+            logger.warning("RemoveDevice %s: %s", path, exc.get_dbus_message())
+
     def _on_props_changed(self, interface, changed, invalidated, path=None) -> None:
         if interface == ADAPTER_IFACE and path == self.adapter_path:
             if "Powered" in changed:
@@ -1557,6 +1710,8 @@ class BluezRadio(Radio):
                 else:
                     self._central_gone(path)
                     self.core.on_disconnected(path)
+            if changed.get("Paired") or changed.get("Bonded"):
+                self.core.on_bonded(path)
             if changed.get("ServicesResolved"):
                 st = self._central.get(path)
                 if st is not None and st["stage"] == "resolve":

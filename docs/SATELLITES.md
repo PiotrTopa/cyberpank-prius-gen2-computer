@@ -166,7 +166,8 @@ Python 3, `dbus-python` + GLib, root, `prius-bled.service`) owns `hci0`:
   advertising our service UUID — for "available" satellites that have not
   connected yet. No continuous scanning (power).
 * Pairing agent: `NoInputNoOutput`, `Pairable` only while the backend's
-  pairing window is open.
+  pairing window is open (or during a per-address self-heal re-pair grant,
+  see "Bond self-heal").
 * **Control socket** `/run/prius/bled.sock` (Unix stream, NDJSON both ways,
   one client = the backend; bled keeps running without a client):
 
@@ -184,6 +185,8 @@ Python 3, `dbus-python` + GLib, root, `prius-bled.service`) owns `hci0`:
   | backend → bled | `{"cmd":"pairable","seconds":120}` (0 = close) |
   | backend → bled | `{"cmd":"status"}` |
   | backend → bled | `{"cmd":"central","enabled":true,"addresses":["AA:…"],"scan_s":8,"period_s":20}` (central role, see "BLE roles") |
+  | backend → bled | `{"cmd":"enrolled","addresses":["AC:EB:…"]}` (enrolled BLE satellites, any role, for "Bond self-heal"; re-sent after every hello) |
+  | bled → backend | `{"ev":"heal","addr":"…","fails":2,"grant_s":60}` (a stale bond was removed, re-pairing accepted from that address) |
 
   `BleTransport` reconnects to the socket with backoff; `available=false`
   while bled is unreachable.
@@ -253,6 +256,42 @@ Python 3, `dbus-python` + GLib, root, `prius-bled.service`) owns `hci0`:
   agent, GATT app and advertisement (and re-applies Pairable) when bluetoothd
   returns; on SIGTERM it unregisters everything, stops discovery and
   restores the adapter's `Pairable` as found at start.
+* **Bond self-heal** (since 2026-11-30). Symptom it fixes: after a satellite
+  reset every reconnect ends in btmon `LE Long Term Key Request` + `Reply`,
+  then `Encryption Change: Connection Terminated due to MIC Failure (0x3d)`,
+  while BlueZ keeps `Paired=yes` — the two sides hold different LTKs (root
+  cause on the airmate satellite: NimBLE-Arduino 2.5.2 persisted a re-keyed
+  bond to RAM only, see that repo's README "Troubleshooting"). Formerly fixed
+  by hand with `bluetoothctl remove <addr>` + a pairing window.
+  * *Which addresses*: the backend sends `enrolled` = every keychain BLE entry
+    with an `address`. The registry stores the address a satellite
+    authenticated from into its keychain entry (`address`, only when it
+    changed), so scanner satellites are covered after their first
+    authenticated session. Trust stays with the Ed25519 handshake; the bond
+    only encrypts the link.
+  * *Detection (heuristic)*: BlueZ does not expose the HCI disconnect reason
+    on D-Bus (0x3d becomes mgmt reason "unknown"), and the agent is not asked.
+    bled counts a connection of an **enrolled** address that BlueZ reports as
+    bonded, that ends < 10 s after `Connected=true` **without any RX write**
+    (a working bond always writes the `\n` hello within ~1 s). Two of them
+    within 120 s trigger the heal (`HEAL_*` in prius-bled). A satellite that
+    deleted its own bond and tries to pair while we are not bondable looks
+    the same and is healed the same way. A real RX write resets the count.
+  * *Heal*: `Adapter1.RemoveDevice(<device>)` (our keys for that address),
+    then a 60 s re-pair grant for that address: `Pairable=true` (the kernel
+    only bonds while bondable) and the agent accepts that address; flag bit1 /
+    the 1 s advertising of the pairing window are **not** used. The kernel
+    accepts a fresh Just Works pairing without asking the agent, so bled
+    removes any bond another device makes while a grant is open and no
+    pairing window is (log `bonded during a re-pair grant … removing`). The
+    grant ends when the satellite's `Paired`/`Bonded` turns true, or after
+    60 s. At most one heal per address per 120 s. Event `heal` to the backend,
+    log lines start with `self-heal:`; `status.heal` lists open grants.
+  * *Satellite side* (airmate firmware ≥ 0.4.1): two encryption failures in a
+    row with a stored bond → it deletes its bond and pairs on the next
+    attempt, which lands in the grant above. A satellite that kept its stale
+    key still recovers: with our bond removed its encryption gets "key
+    missing" and NimBLE re-pairs at once.
 * **BleTransport**: `available` once bled said `hello`; `state` =
   `pairing` / `advertising` / `down` (bled unreachable, adapter off, or not
   advertising), `detail` = the effective interval (`"10 s"`, `"1 s"`) or the

@@ -338,3 +338,22 @@ def test_central_scan_events_feed_discovered(transport, sock_path):
         assert transport.send("AA:BB:CC:DD:EE:B1", "{}") is True
     finally:
         bled.close()
+
+
+def test_set_enrolled_sent_and_resent_after_reconnect(transport, sock_path):
+    transport.set_enrolled(["ac:eb:e6:1a:59:ca"])          # before bled exists: remembered
+    bled = FakeBled(sock_path)
+    transport.start()
+    try:
+        assert bled.wait_cmd("enrolled") == {"cmd": "enrolled", "addresses": ["AC:EB:E6:1A:59:CA"]}
+        transport.set_enrolled(["AC:EB:E6:1A:59:CA", "AA:BB:CC:DD:EE:01"])
+        wait_for(lambda: len([c for c in bled.commands if c["cmd"] == "enrolled"]) == 2)
+    finally:
+        bled.close()
+    wait_for(lambda: not transport.status().available)
+    bled2 = FakeBled(sock_path)
+    try:
+        assert bled2.wait_cmd("enrolled", timeout=5) == {
+            "cmd": "enrolled", "addresses": ["AA:BB:CC:DD:EE:01", "AC:EB:E6:1A:59:CA"]}
+    finally:
+        bled2.close()

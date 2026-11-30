@@ -143,3 +143,8 @@ class SatelliteTransport(ABC):
         """Central-role hint (BLE only): scan for and connect to the enrolled
         "beacon" satellites at ``addresses`` while ``enabled`` (docs/SATELLITES.md
         §4 "BLE roles"); others: no-op."""
+
+    def set_enrolled(self, addresses: Sequence[str] = ()) -> None:  # optional
+        """BLE only: the addresses of enrolled satellites (keychain), for
+        prius-bled's bond self-heal (docs/SATELLITES.md "Bond self-heal");
+        others: no-op."""

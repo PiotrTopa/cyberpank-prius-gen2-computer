@@ -109,6 +109,8 @@ class BleTransport(SatelliteTransport):
         self._last_auto_scan = 0.0
         # desired central role (None = never set); re-sent after every bled hello
         self._central: Optional[Tuple[bool, Tuple[str, ...]]] = None
+        # enrolled satellite addresses for bled's bond self-heal (None = never set)
+        self._enrolled: Optional[Tuple[str, ...]] = None
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> bool:
@@ -182,6 +184,15 @@ class BleTransport(SatelliteTransport):
 
     def _send_central(self, want: Tuple[bool, Tuple[str, ...]]) -> None:
         self._command({"cmd": "central", "enabled": want[0], "addresses": list(want[1])})
+
+    def set_enrolled(self, addresses: Sequence[str] = ()) -> None:
+        """Addresses of enrolled BLE satellites: prius-bled may remove a stale
+        bond of one of them and accept its re-pairing (bond self-heal).
+        Remembered and re-sent after every bled hello, like the central role."""
+        want = tuple(sorted({str(a).upper() for a in addresses}))
+        with self._lock:
+            self._enrolled = want
+        self._command({"cmd": "enrolled", "addresses": list(want)})
 
     def request_status(self) -> None:
         self._command({"cmd": "status"})
@@ -363,13 +374,20 @@ class BleTransport(SatelliteTransport):
             with self._lock:
                 self._hello = msg
                 central = self._central
+                enrolled = self._enrolled
             logger.info("BLE: bled hello adapter=%s address=%s", msg.get("adapter"), msg.get("address"))
             if central is not None:
                 self._send_central(central)
+            if enrolled is not None:
+                self._command({"cmd": "enrolled", "addresses": list(enrolled)})
         elif ev == "status":
             self._on_status(msg)
         elif ev == "link":
             self._on_link(msg)
+        elif ev == "heal":
+            logger.warning("BLE: bled removed the stale bond of %s after %s failed encryption "
+                           "attempts; accepting its re-pairing for %s s",
+                           msg.get("addr"), msg.get("fails"), msg.get("grant_s"))
         elif ev == "data":
             addr = str(msg.get("addr", "")).upper()
             line = msg.get("line")
