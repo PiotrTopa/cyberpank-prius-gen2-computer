@@ -59,6 +59,30 @@ function MetricRow({ metric, t }: { metric: ManifestMetric; t: Record<string, un
     unit={v === undefined || metric.display === 'duration' ? undefined : metric.unit} tone={mt} />;
 }
 
+// Compact tile for the Overview card: label above, value below, three per row.
+function MetricTile({ metric, t }: { metric: ManifestMetric; t: Record<string, unknown> }) {
+  const v = typedValue(metric, t);
+  const mt = tone(metricTone(metric, v));
+  let text: string;
+  let cls = 'text-slate-100';
+  if (metric.kind === 'bool' && !metric.labels) {
+    text = v === undefined ? '--' : (v ? 'ON' : 'OFF');
+    cls = v ? 'text-hud-green' : 'text-slate-500';
+  } else {
+    text = formatValue(metric, v) ?? '--';
+    if (mt === 'red') cls = 'text-hud-red';
+    else if (mt === 'amber') cls = 'text-hud-amber';
+    else if (mt === 'green') cls = 'text-hud-green';
+  }
+  const unit = v === undefined || metric.display === 'duration' || (metric.kind === 'bool' && !metric.labels) ? '' : metric.unit;
+  return (
+    <div className="flex flex-col min-w-0">
+      <span className="text-[0.6rem] uppercase tracking-wider text-slate-500 truncate">{metric.label}</span>
+      <span className={cx('text-sm tnum truncate', cls)}>{text}{unit ? <span className="text-slate-600 text-[0.65rem]"> {unit}</span> : null}</span>
+    </div>
+  );
+}
+
 // ── history ─────────────────────────────────────────────────────────────────
 
 /** Overview: one sparkline per overview chart metric, last 6 h. */
@@ -274,6 +298,7 @@ export function SatelliteCard({ n, m, now, busy, run, variant = 'full', classNam
 }) {
   const [advanced, setAdvanced] = useState(false);
   const [details, setDetails] = useState(false);
+  const [ctlOpen, setCtlOpen] = useState(false);   // Overview: controls folded until needed
   const overview = variant === 'overview';
   const t = (n.telemetry && typeof n.telemetry === 'object' ? n.telemetry : {}) as Record<string, unknown>;
   const stale = staleReason(n, m, now);
@@ -286,7 +311,10 @@ export function SatelliteCard({ n, m, now, busy, run, variant = 'full', classNam
   const bodyCtl = controls.filter((c) => c.placement !== 'header' && !c.advanced
     && (!overview || (m.overview?.controls ?? []).includes(c.id)));
   const advCtl = overview ? [] : controls.filter((c) => c.placement !== 'header' && c.advanced);
-  const controlled = new Set(bodyCtl.map((c) => c.value).filter(Boolean));
+  const showCtl = !overview || ctlOpen;
+  // values bound to a visible control are shown by the control; when the Overview controls are
+  // folded they appear in the compact value grid instead
+  const controlled = new Set(showCtl ? bodyCtl.map((c) => c.value).filter(Boolean) : []);
   const alarms = m.metrics.filter((x) => x.kind === 'bitmask' && (x.group ?? 'main') === 'main'
     && (typedValue(x, t) as number | undefined));
   const shown = (x: ManifestMetric) => x !== hero && x !== stateMetric && !controlled.has(x.key)
@@ -354,13 +382,30 @@ export function SatelliteCard({ n, m, now, busy, run, variant = 'full', classNam
         </p>
       ))}
 
-      {bodyCtl.map((c) => <Control key={c.id} c={c} n={n} m={m} t={t} busy={busy} run={run} compact={overview} />)}
+      {!overview && bodyCtl.map((c) => <Control key={c.id} c={c} n={n} m={m} t={t} busy={busy} run={run} />)}
 
-      {rows.length > 0 && (
-        <div className={cx('flex flex-col gap-2', !overview && 'border-t border-ink-700 pt-2',
-          overview && 'border-t border-ink-700 pt-2')}>
+      {rows.length > 0 && (overview ? (
+        <div className="grid grid-cols-3 gap-x-3 gap-y-1.5">
+          {rows.map((x) => <MetricTile key={x.key} metric={x} t={t} />)}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2 border-t border-ink-700 pt-2">
           {rows.map((x) => <MetricRow key={x.key} metric={x} t={t} />)}
         </div>
+      ))}
+
+      {overview && bodyCtl.length > 0 && (
+        <>
+          <button className="flex items-center gap-1.5 text-[0.7rem] uppercase tracking-wider text-slate-500 hover:text-slate-200 self-start"
+            onClick={() => setCtlOpen(!ctlOpen)}>
+            {ctlOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />} Controls
+          </button>
+          {ctlOpen && (
+            <div className="flex flex-col gap-2 border-t border-ink-700 pt-2">
+              {bodyCtl.map((c) => <Control key={c.id} c={c} n={n} m={m} t={t} busy={busy} run={run} compact />)}
+            </div>
+          )}
+        </>
       )}
 
       {overview && chartKeys.length > 0 && <OverviewCharts n={n} m={m} keys={chartKeys} />}
