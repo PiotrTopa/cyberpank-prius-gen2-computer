@@ -10,8 +10,9 @@ import {
 } from '../lib/satellites';
 import { Btn, Chip, DataRow, Dot, Panel, type Tone } from '../components/ui';
 import { RailChip, WakeLocks } from '../components/SatellitesPanel';
-import { AirmateCard } from '../components/AirmateCard';
-import { isAirmate } from '../lib/airmate';
+import { SatelliteCard } from '../components/SatelliteCard';
+import { useSatelliteManifests } from '../hooks/useSatelliteManifests';
+import { manifestFor } from '../lib/satelliteManifest';
 
 const PAIR_SECONDS = 120;
 
@@ -348,12 +349,17 @@ export function SatellitesTab({ sats, nodes, holders, rail, now }: {
   const showPairing = multi || sats.pairing != null;
   const pairingOpen = pairingLeft(sats.pairing, now) != null;
 
-  const heaters = nodes.filter(isAirmate);
+  // Nodes with a UI manifest (docs/SATELLITES.md §8) get their generic card.
+  const manifests = useSatelliteManifests();
+  const cards = nodes.flatMap((n) => {
+    const m = manifestFor(n, manifests);
+    return m ? [{ n, m }] : [];
+  });
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-      {heaters.map((n) => (
-        <AirmateCard key={`airmate-${n.device_id}`} n={n} now={now} busy={busy} run={run} />
+      {cards.map(({ n, m }) => (
+        <SatelliteCard key={`sat-${n.device_id}`} n={n} m={m} now={now} busy={busy} run={run} />
       ))}
       {transports.map((t) => (
         <TransportCard key={t} t={t} st={transportStatus(sats, t, rail)} sats={sats} rail={rail}

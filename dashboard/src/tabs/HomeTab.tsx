@@ -10,6 +10,8 @@ import { Btn, DataRow, Dot, Panel, Segmented, Sparkline } from '../components/ui
 import { SatellitesPanel } from '../components/SatellitesPanel';
 import { UsbHubPanel } from '../components/UsbHubPanel';
 import { CameraPreviewPanel } from '../components/CameraPreviewPanel';
+import { SatelliteOverviewCards } from '../components/SatelliteCard';
+import { useSatelliteManifests } from '../hooks/useSatelliteManifests';
 
 const n1 = (v?: number | null) => (v == null ? undefined : v.toFixed(1));
 /** Signed watts: + drawn from the 12 V battery, − net charge (solar charger). */
@@ -436,6 +438,7 @@ export function HomeTab({ state, now, sum, satNodes, satHolders, onOpenSystem }:
   const batt: PowerSplit | undefined = sum?.parked;
   const pbAge = pb.last_update_time != null ? nowS - pb.last_update_time : null;
   const stale = pbAge == null || pbAge > 15 ? `stale ${fmtAge(pb.last_update_time, now)}` : null;
+  const manifests = useSatelliteManifests();
 
   return (
     <div className="flex flex-col gap-3">
@@ -456,9 +459,11 @@ export function HomeTab({ state, now, sum, satNodes, satHolders, onOpenSystem }:
       </section>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 items-start">
-        {/* Phone order (columns stack): power, environment, what's running,
-            powerbox, thermal, then camera, USB hub, satellites. */}
+        {/* Phone order (columns stack): manifest-backed satellites seen in
+            the last few minutes (e.g. the heater), power, environment, what's
+            running, powerbox, thermal, then camera, USB hub, satellites. */}
         <div className="flex flex-col gap-3">
+          <SatelliteOverviewCards nodes={satNodes} manifests={manifests} now={now} />
           <PowerPanel state={state} sum={sum} />
           <EnvironmentPanel state={state} />
         </div>

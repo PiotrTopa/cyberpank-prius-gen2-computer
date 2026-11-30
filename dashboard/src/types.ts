@@ -148,6 +148,8 @@ export interface SatelliteNode {
   telemetry_ts?: number;
   /** last command ack from the satellite */
   last_ack?: { cmd?: string; ok?: boolean; err?: string; ts?: number } | null;
+  /** UI manifest id "<id>@<version>" ("" = none; docs/SATELLITES.md §8) */
+  manifest?: string;
 }
 
 export interface SatTransportStatus {
