@@ -10,6 +10,9 @@ Why a dedicated thread with its own SQLite connection:
 Each tick (default 1 Hz) the sink:
   1. snapshots ``store.state``,
   2. appends one raw sample per known signal (batched in a transaction),
+     plus the ``history: true`` metrics of manifest-backed satellites
+     (``sat.<id>.<key>``, on a new status when changed or every >= 10 s;
+     satellite_manifests.SatelliteHistory),
   3. diffs against the previous snapshot to emit discrete events.
 
 Periodically it cascades rollups (raw→1min→1hour→1day) and prunes old data.
@@ -22,6 +25,7 @@ import threading
 import time
 from typing import Optional
 
+from ..satellite_manifests import SatelliteHistory
 from ..state.app_state import AppState
 from ..state.store import Store
 from .database import MetricsDatabase
@@ -50,6 +54,7 @@ class MetricsSink:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._prev_state: Optional[AppState] = None
+        self._sat_history = SatelliteHistory()
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -112,6 +117,10 @@ class MetricsSink:
     def _sample_once(self, conn, ts: float) -> None:
         state = self._store.state
         samples = sample_all(state, ts)
+        try:
+            samples.extend(self._sat_history.samples(state.satellites.nodes, ts))
+        except Exception:
+            logger.exception("Satellite history sample failed")
         if samples:
             self._db.write_samples(conn, samples)
         events = detect_events(self._prev_state, state, ts)

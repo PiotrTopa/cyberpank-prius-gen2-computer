@@ -1368,6 +1368,15 @@ class Store:
                 kwargs["telemetry_ts"] = now
             if getattr(action, "ack", None) is not None:
                 kwargs["last_ack"] = {**dict(action.ack), "ts": now}
+            if "telemetry" in kwargs or "caps" in kwargs:
+                # UI manifest: latched `ui` key, else by caps (docs/SATELLITES.md §8).
+                from ..satellite_manifests import resolve_manifest
+                tel = kwargs.get("telemetry", node.telemetry) or {}
+                try:
+                    kwargs["manifest"] = resolve_manifest(tel.get("ui"),
+                                                          kwargs.get("caps", node.caps))
+                except Exception:
+                    logger.exception("Satellite %d: manifest resolution failed", action.device_id)
             nodes[action.device_id] = replace(node, **kwargs)
             self._state = replace(
                 self._state,

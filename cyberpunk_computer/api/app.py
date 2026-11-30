@@ -11,6 +11,8 @@ Surface (versioned under /api/v1), designed for the future Android dashboard:
     GET  /api/v1/metrics/catalog      available signals + commands
     GET  /api/v1/metrics              time-series history (auto/raw/1m/1h/1d)
     GET  /api/v1/events               discrete power/vehicle events
+    GET  /api/v1/satellites/manifests satellite UI manifests (api.satellite_routes)
+    GET  /api/v1/satellites/{id}/history  history of a satellite's manifest metrics
     POST /api/v1/commands/{name}      send a command to the vehicle/twin
     GET  /api/v1/bean/frames          last BEAN body-bus frames (?since=seq&limit=n)
     GET  /api/v1/roadsense[/...]      roadsense perception API front (see
@@ -232,6 +234,12 @@ def create_app(
             lambda: db.query_events(reads.get(), start, end, type, limit)
         )
         return {"from": start, "to": end, "events": serialize_events(rows)}
+
+    # ── satellite UI manifests + history (docs/SATELLITES.md §8) ────────────
+
+    from .satellite_routes import register as register_satellites
+
+    register_satellites(app, API_PREFIX + "/satellites", require_auth, db, reads, bridge)
 
     # ── commands ─────────────────────────────────────────────────────────────
 

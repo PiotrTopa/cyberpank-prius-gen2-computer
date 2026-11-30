@@ -47,8 +47,11 @@ $SATKEY --dir $B/keys new airmate --transport ble \
 $SATKEY --dir $B/keys list          # airmate = 300 on an empty bench keychain (301 on the car)
 ```
 
-The caps are signed into the certificate; the dashboard shows the heater card
-for nodes with the `airmate` cap.
+The caps are signed into the certificate. The dashboard shows the heater card
+for nodes with a UI manifest: firmware ≥ airmate-sat-0.4 names it in its
+session-once `ui` key (`airmate@1`), older firmware gets it through the
+`airmate` cap (docs/SATELLITES.md, UI manifests and history). Check with
+`curl -s http://127.0.0.1:8080/api/v1/state | grep -o '"manifest":"[^"]*"'` once the backend runs.
 
 The satellite pins the car's BLE address. On the bench the laptop adapter plays
 the car, so give the satellite that address:
@@ -148,11 +151,22 @@ link. The satellite answers with a fresh `status` (→ `telemetry`) and an `ack`
 After a link loss the satellite's default policy (`llp` 3) stops heating and
 leaves the thermostat off (`lls` = `cooldown`/`off`): send `mode: auto` again.
 `rst` (reset reason) arrives only in a session's first status; the backend
-keeps it in `telemetry`.
+keeps it in `telemetry` (as `ver`, `llp`, `bfw` and `ui`).
 The live state stream is `ws://127.0.0.1:8080/api/v1/stream`.
+
+History of the manifest's `history: true` metrics (recorded on a new status
+when a value changed, else every ≥ 10 s):
+
+```sh
+curl -s "$API/satellites/300/history?metric=t,sp,h&range=15m&res=raw"
+curl -s $API/satellites/manifests | python3 -m json.tool | head
+```
 
 ## Without a radio
 
 `tests/test_satellite_telemetry.py` runs the service wiring end to end over a
 fake link (real Ed25519 auth): status → telemetry, ack → last_ack, and
 `mode: off` reaching the satellite as `local` then `set`.
+`tests/test_satellite_manifests.py` covers the manifests (validation, `ui` /
+cap resolution, history sampling, the `/satellites` routes and every manifest
+control built with the real command builders).

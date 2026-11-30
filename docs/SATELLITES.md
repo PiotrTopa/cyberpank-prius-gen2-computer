@@ -449,8 +449,9 @@ payload with no per-device ingress handler is handled generically:
 (unknown keys kept; at most 48 keys, keys ≤ 32 chars, strings ≤ 128 chars,
 nested values ≤ 512 B of JSON, NaN → null), `{"a":"ack",…}` sets `last_ack`
 (a failed ack is also logged as a warning); anything else is ignored.
-`rst` (reset reason, sent only in a session's first status) is latched: a
-status without it keeps the previous value. A non-zero integer `btn` (button
+The session-once keys `rst`, `ver`, `llp`, `bfw` and `ui` (sent only in a
+session's first status) are latched: a status without them keeps the previous
+value. `ui` names the node's UI manifest ([UI manifests](#ui-manifests-and-history)). A non-zero integer `btn` (button
 events since the last status) is also dispatched as
 `InputEventAction(device="satellite:<id>", event="btn", value=<mask>)`, which
 the backend re-broadcasts to clients as an `input` event. The
@@ -458,6 +459,59 @@ values stay when the node goes offline; clients grey them out using `online`
 and `telemetry_ts`. RS485 payloads keep going through the gateway ingress
 handlers and never reach this path. `reported_config` keeps its meaning (the
 config the satellite acknowledged); telemetry is not folded into it.
+
+### UI manifests and history
+
+A satellite's repository owns a declarative **UI manifest**
+(`manifest/<id>.v<n>.json`, JSON Schema `manifest/schema.json`, generic for any
+satellite; format in prius-airmate-satellite `docs/manifest.md`): every
+telemetry key with label, unit, kind (`number`/`bool`/`enum`/`bitmask`/`text`),
+`history` flag, chart range and Overview flag, condition notes, and every
+control (`switch`/`enum`/`number`/`button` with fields, `advanced`, `confirm`)
+mapped onto a car REST command with `$sat_id` / `$value` / `$field.<id>`
+placeholders. The dashboard renders one generic `SatelliteCard` from it; a new
+satellite needs a manifest, not UI code.
+
+- **Vendoring.** The car keeps copies in `satellites/manifests/`
+  (`<id>.v<n>.json`, the schema, `SOURCES.json` with source commit and
+  sha256), written by
+  `tools/sync_satellite_manifests.py --from <repo path | path@ref | git URL[@ref]>`.
+  The tool validates each manifest against the schema (`jsonschema`) and against
+  the car (`satellite_manifests.validate_manifest`: references between sections,
+  placeholders, every command exists in `api/commands.py`) and refuses to write
+  on any problem; `--check` only compares (exit 1 when out of date). Older
+  versions stay vendored for satellites on older firmware. `POCO/sync.sh --app`
+  pushes the directory to `$APP_DEST/satellites/manifests`.
+- **Loading.** `cyberpunk_computer/satellite_manifests.py` loads every vendored
+  manifest at backend start (`BACKEND_SATELLITE_MANIFESTS` overrides the
+  directory); a file that fails validation is logged and skipped.
+- **Node → manifest.** `SatelliteNode.manifest` (`"airmate@1"`, `""` = none) is
+  set by the reducer whenever telemetry or caps change: the latched `ui` key
+  when that manifest is vendored; else the lowest version of a manifest whose
+  `match_caps` meets the node's caps (firmware without `ui` predates any later
+  version: airmate-sat ≤ 0.3 → `airmate@1`). An announced `ui` the car does not
+  have resolves to `""` (run the sync tool).
+- **API.** `GET /api/v1/satellites/manifests` → `{"manifests": {id: manifest},
+  "errors": {file: [...]}}`.
+- **History.** The metrics sink (`metrics/sink.py`, 1 Hz) also samples every
+  `history: true` metric of every node with a manifest into the metrics store
+  as signal `sat.<sat_id>.<key>`: only when a new status arrived
+  (`telemetry_ts` moved), and per metric only when the value changed or ≥ 10 s
+  after its previous sample. Numbers are stored × `scale`, bools as 0/1, enums
+  as the option index, bitmasks as the integer; an absent key reads as the
+  metric's `default`. Rows follow the normal tiers (raw 2 days, 1 min 90 days,
+  1 h 2 years, 1 day forever). `GET /api/v1/satellites/<id>/history?metric=t,h&range=6h[&res=]`
+  (`range` 15m/1h/6h/24h/7d/30d or `from`/`to`; `res` auto/raw/1m/1h/1d; ≤ 8
+  metrics) → `{"sat_id", "manifest", "from", "to", "resolution",
+  "series": {key: [{"t","min","max","avg","last","n"}]}}`. The same signals
+  are also readable through `/api/v1/metrics?signal=sat.301.t`.
+- **Dashboard.** The Satellites view (System tab) shows the full card for every
+  node with a manifest: readings, controls, history chart (metric and range
+  pickers), Details, and the advanced controls behind a toggle with the
+  manifest's warning (controls with `confirm` ask inline first). The Overview
+  page shows a compact card (hero, state chip, `overview.controls`, primary
+  metrics, 6 h sparklines of `overview.charts`) while the node is online or was
+  heard from within 5 min; stale readings are greyed.
 
 ## 6. REST commands (`api/commands.py`)
 
@@ -480,7 +534,10 @@ The `airmate_*` commands queue `EnqueueSatelliteCommandAction`s at priority 30
 queues in order). They never use `desired_config`: that is re-pushed on every
 reconnect and would overwrite changes made with the heater's own buttons. The
 satellite validates again; the result shows in `telemetry` and `last_ack`.
-Protocol: github.com/PiotrTopa/prius-airmate-satellite. Bench recipe:
+The dashboard's heater card is generated from the satellite's UI manifest
+(`satellites/manifests/airmate.v1.json`, see
+[UI manifests](#ui-manifests-and-history)), which maps its controls onto these
+commands. Protocol: github.com/PiotrTopa/prius-airmate-satellite. Bench recipe:
 [bench-ble.md](bench-ble.md).
 
 All five registry commands map to one `SatelliteRegistryCommandAction(op, params)`
@@ -497,7 +554,10 @@ up (wifi-grace), which the `wifi` transport reports as `ap-down`.
 
 Code: `backend/satellite_keychain.py`, `backend/satellite_auth.py`,
 `backend/satellite_registry.py`, `io/rs485_transport.py`,
-`io/wifi_transport.py`, `POCO/rootfs/usr/local/sbin/prius-satkey`.
+`io/wifi_transport.py`, `POCO/rootfs/usr/local/sbin/prius-satkey`; UI
+manifests and history: `satellite_manifests.py`, `api/satellite_routes.py`,
+`tools/sync_satellite_manifests.py`, `satellites/manifests/`, dashboard
+`components/SatelliteCard.tsx` + `lib/satelliteManifest.ts`.
 
 **Wire envelope (BLE/Wi-Fi).** One JSON object per line:
 `{"id": <sat_id>, "d": {...}}` in both directions; `id` is omitted until

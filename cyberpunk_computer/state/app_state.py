@@ -976,6 +976,11 @@ class SatelliteNode:
     telemetry_ts: float = 0.0
     # Last command acknowledgement from the satellite: {"cmd", "ok", "err"?, "ts"}.
     last_ack: Mapping = field(default_factory=dict)
+    # UI manifest of the node, "<id>@<version>" ("" = none; docs/SATELLITES.md
+    # §8): the latched telemetry key ``ui`` when that manifest is vendored,
+    # else by caps (satellite_manifests.resolve_manifest). Clients fetch the
+    # manifests from GET /api/v1/satellites/manifests.
+    manifest: str = ""
 
 
 @dataclass(frozen=True)

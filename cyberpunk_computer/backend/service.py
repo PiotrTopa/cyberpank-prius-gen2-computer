@@ -728,6 +728,13 @@ class BackendService:
         # controllers exist — its VBUS goes through powerbox relay ch2.)
 
         db = MetricsDatabase(cfg.db_path)
+        try:
+            # Satellite UI manifests (docs/SATELLITES.md §8): load + log once
+            # here rather than on the engine thread's first satellite status.
+            from ..satellite_manifests import get_registry
+            get_registry()
+        except Exception:
+            logger.exception("Satellite manifests could not be loaded")
 
         # Fuelling log (docs/FUEL_LOG.md): fuel_log.db next to the metrics
         # database, fuel_log_* commands, state.fuel_log. Live data only.

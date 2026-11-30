@@ -143,6 +143,12 @@ if [ "$DO_APP" = 1 ]; then
         "$REPO_ROOT/cyberpunk_computer/" "$PHONE:$APP_DEST/cyberpunk_computer/" </dev/null
     # shellcheck disable=SC2086
     scp $SSH_OPTS "$REPO_ROOT/requirements.txt" "$PHONE:$APP_DEST/requirements.txt" </dev/null
+    # Satellite UI manifests (docs/SATELLITES.md §8), read by the backend from
+    # $APP_DEST/satellites/manifests.
+    # shellcheck disable=SC2086
+    ssh -n $SSH_OPTS "$PHONE" "mkdir -p $APP_DEST/satellites/manifests"
+    rsync -rlpt --delete -e "ssh $SSH_OPTS" \
+        "$REPO_ROOT/satellites/manifests/" "$PHONE:$APP_DEST/satellites/manifests/" </dev/null
     # Powerbox firmware + its NDJSON flash tool, for prius-flash-powerbox.
     # shellcheck disable=SC2086
     ssh -n $SSH_OPTS "$PHONE" "mkdir -p $APP_DEST/powerbox"
