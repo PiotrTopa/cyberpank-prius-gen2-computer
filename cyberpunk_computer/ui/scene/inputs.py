@@ -29,6 +29,7 @@ from collections.abc import Mapping   # isinstance on typing.Mapping is several 
 from typing import Any, Callable, NamedTuple, Optional, Sequence, Tuple
 
 from .mapinfo import Geo, MapInfo, parse_geo, parse_map, usable_map
+from .speedo import SPEEDO
 
 # Default sample distances (metres ahead of the camera) of lane/edge/path
 # polylines when the scene mapping carries no "x".
@@ -189,8 +190,8 @@ class SceneInputs(NamedTuple):
     # cruise
     cruise_active: bool = False
     cruise_main: Optional[bool] = None     # main switch; None = not known
-    cruise_set_kmh: Optional[int] = None
-    cruise_mem_kmh: Optional[int] = None
+    cruise_set_kmh: Optional[int] = None   # speedometer units (speedo.py), for display only
+    cruise_mem_kmh: Optional[int] = None   # speedometer units, for display only
     cruise_gap: Optional[int] = None       # adaptive-cruise gap setting 1..3 (no source yet)
     # perception
     rs_state: str = ""                     # RoadsenseState.state ("" = not configured)
@@ -495,6 +496,7 @@ def read_inputs(state: Any, feed: Optional[SceneFeed] = None, map_limit: bool = 
     # silent), the true speed for everything physical.
     real = _num(_first((veh,), ("real_speed_kmh", "speed_kmh"))) or 0.0
     spd = _num(getattr(veh, "display_speed_kmh", None))
+    SPEEDO.observe(_num(getattr(veh, "real_speed_kmh", None)), spd)
     if spd is None:
         spd = real
     gear = getattr(veh, "gear", None)
@@ -555,8 +557,10 @@ def read_inputs(state: Any, feed: Optional[SceneFeed] = None, map_limit: bool = 
     if getattr(veh, "ice_stopped", None) is True:
         ice = False
 
-    cs = _num(getattr(veh, "cruise_set_speed", None))
-    cm = _num(getattr(veh, "cruise_memory_speed", None))
+    # cruise set / memory speed: true km/h on the bus, speedometer units here
+    # (all the driver reads; speedo.py)
+    cs, cm = SPEEDO.cruise(_num(getattr(veh, "cruise_set_speed", None)),
+                           _num(getattr(veh, "cruise_memory_speed", None)))
     cg = _num(_first((veh,), ("cruise_gap", "acc_gap")))
     return SceneInputs(
         speed_kmh=max(0.0, spd),
@@ -569,8 +573,8 @@ def read_inputs(state: Any, feed: Optional[SceneFeed] = None, map_limit: bool = 
         head=head, high=high, tail=tail, fog=fog, brake=_opt_bool(brake_v),
         cruise_active=bool(getattr(veh, "cruise_active", False)),
         cruise_main=_opt_bool(getattr(veh, "cruise_main_switch", None)),
-        cruise_set_kmh=int(cs) if cs else None,
-        cruise_mem_kmh=int(cm) if cm else None,
+        cruise_set_kmh=cs,
+        cruise_mem_kmh=cm,
         cruise_gap=int(cg) if cg else None,
         **read_perception(state, feed, map_limit),
     )

@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ...state.app_state import AppState, GearPosition
 from .inputs import DEFAULT_XS, SCENE_EVENT, SceneFeed
+from .speedo import base_display_kmh
 
 SIZE = (480, 240)
 DURATION = 44.0
@@ -181,7 +182,7 @@ def state_at(t: float, vision: str = "live", mods: Optional[Dict[str, Any]] = No
     ice = ready and 11.0 < t < 30.0
     veh = replace(
         st.vehicle, ready_mode=ready, acc_on=True, ig_on=True, gear=gear, speed_kmh=spd,
-        real_speed_kmh=spd, display_speed_kmh=float(int(spd * 1.08 + 0.5)),
+        real_speed_kmh=spd, display_speed_kmh=float(int(base_display_kmh(spd) + 0.5)),
         ice_running=ice, brake_switch=braking, brake_pressed=40 if braking else 0,
         cruise_main_switch=False if ready else None)
     if "cruise" in mods:

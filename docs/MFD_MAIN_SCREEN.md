@@ -52,7 +52,7 @@ Scene HUD while driving (all on the scene surface):
 | Place | Content |
 |---|---|
 | top line, y 3..29 | the signs. From the left: warning signs ahead, nearest first, each followed by the expected distance in metres (default: up to three, within 400 m). Right-aligned against the limit: the rules in effect (default: up to six; as many as fit, `+n` for the rest); a small pointer under a rule that binds one side of the road. Then the ego traffic light as a three-lamp signal with its distance in metres, the speed-limit sign and the link LED |
-| speed | not shown in the scene (the car has a speedometer). `show_speed` brings back speed (Terminus 28, `display_speed_kmh`), `km/h`, gear and the green `SET nn` chip top-left; the signs then move to a row at y 33..52 |
+| speed | not shown in the scene (the car has a speedometer). `show_speed` brings back speed (Terminus 28, `display_speed_kmh`), `km/h`, gear and the green `SET nn` chip top-left (`nn` in speedometer units, section 6.9); the signs then move to a row at y 33..52 |
 | bottom-right | the `RDR` button (34 x 22, touch zone 46 x 33) that switches to the radar view (section 6.8); left of it the lane boxes: one per lane seen, the own lane lit (only when a neighbouring lane is seen; section 6.4) |
 | bottom-left | chip `HIGH` while the high beam is on (all lamps with `lamp_chips = all`), above it the perception status (nothing when live) |
 | from the map (section 6.5; only with a usable map) | top-left, before the warnings: the next speed limit as a dashed ring with its distance; under the link LED a 5 x 7 pin (amber on dead reckoning); beyond the camera's 100 m the road up to the horizon; bottom-right the lane boxes from the map's lane count; bottom-left the tunnel exit distance |
@@ -65,7 +65,7 @@ Status strip (`scene/powerbox.py::StatusStrip`, 194 x 21):
 
 | x | Content |
 |---|---|
-| 0..71 | **Cruise slot.** Caption `CRUISE`; the state in Terminus 14 (`--` nothing known, `OFF` main switch off, `READY` main switch on, `ON` engaged, green); the set speed in Terminus 14 (`--` when unknown; the memory speed dim with a bar over it when only that is known); three gap bars at x 64..72 drawn only when a gap setting exists |
+| 0..71 | **Cruise slot.** Caption `CRUISE`; the state in Terminus 14 (`--` nothing known, `OFF` main switch off, `READY` main switch on, `ON` engaged, green); the set speed in Terminus 14 in speedometer units (section 6.9; `--` when unknown; the memory speed dim with a bar over it when only that is known); three gap bars at x 64..72 drawn only when a gap setting exists |
 | 76..138 | Caption `HV kW`; the HV battery power in Terminus 14 (green while charging); `ICE` / `CHG` / `EV` in Terminus 14 |
 | 140..176 | 18 history bars (1 px + 1 px gap, discharge up in cyan, charge down in green, +-25 kW, time base = `display.power_chart_time_base`, 60 s by default) |
 | 180..191 | SOC as the 8 segments of the factory gauge |
@@ -157,8 +157,8 @@ striped sun and the skylines are 80s arcade; the depth scale is logarithmic (sec
 
 Rules that hold in every state: nothing is drawn for data that is not there (no lead in the scene
 = no vehicle; unknown doors = no door text; unknown lamps = dark lenses); a short stop keeps the
-road view; the speed shown is `display_speed_kmh` (the speedometer value), motion and the time gap
-use the real speed.
+road view; the speed shown is `display_speed_kmh` (the speedometer value), and so are the cruise set
+and memory speeds (converted, section 6.9); motion and the time gap use the real speed.
 
 Lead vehicle colour: cyan at a time gap >= 1.5 s, amber below, red below 0.8 s (information only;
 nothing acts on it). The limit digits turn amber more than 3 km/h above the limit.
@@ -219,7 +219,7 @@ offset: lane points need no projection (`SceneRenderer._row`, `_xs_table`).
 | any door | `bean.decoded["any_door_open"]`, `["door_open"]`, `dynamics.door_open` when set |
 | low beam, tail (position), front fog, high beam | `bean.decoded["lamp_head" / "lamp_tail" / "lamp_fog_front" / "lamp_high_beam"]`, else `dynamics.low_beam / parking_lights / fog_front / high_beam` |
 | stop lamps | `vehicle.brake_switch`, else `vehicle.brake_pressed > 0` |
-| cruise engaged, main switch, set speed, resume speed | `vehicle.cruise_active`, `.cruise_main_switch` (None = unknown), `.cruise_set_speed` (while engaged), `.cruise_memory_speed` (the resume speed, kept after a cancel) — `io/cruise_fusion.py` from 21D3, BEAN 62:C8 and CAN 0x5C8 / 0x120, verified on the 2026-11-16 cruise drive ([BEAN_SIGNALS.md](BEAN_SIGNALS.md) §1) |
+| cruise engaged, main switch, set speed, resume speed | `vehicle.cruise_active`, `.cruise_main_switch` (None = unknown), `.cruise_set_speed` (while engaged), `.cruise_memory_speed` (the resume speed, kept after a cancel) — `io/cruise_fusion.py` from 21D3, BEAN 62:C8 and CAN 0x5C8 / 0x120, verified on the 2026-11-16 cruise drive ([BEAN_SIGNALS.md](BEAN_SIGNALS.md) §1). The state holds true km/h; `SceneInputs.cruise_set_kmh` / `.cruise_mem_kmh` are in speedometer units (section 6.9) |
 | cruise gap setting | `vehicle.cruise_gap` / `.acc_gap` if a state ever has one (none today) |
 | HV power, SOC | `energy.battery_power_kw`, `energy.battery_soc`, bars from `avc.battery_bars` else `dynamics.soc_bars` |
 | roadsense running | `roadsense.state == "running"` and `roadsense.api_ok` not False |
@@ -512,6 +512,40 @@ all round with its track state, the lead in it) when the integrator sends it, el
 What it does not do: no heading change of the own car in a curve (the plan turns with the car: the car frame is all
 the scene carries; the history dots then lag sideways); no seen / remembered boundary drawn (the camera's field is
 not in the scene; every target says by its own symbol what it is); no persistence of the choice across restarts.
+
+### 6.9 Cruise speeds in speedometer units (`scene/speedo.py`, 2026-12-01)
+
+The speedometer over-reads: `display_speed_kmh` (BEAN `FE:24`) is above the true speed
+`real_speed_kmh` (CAN 0x0B4). The cruise ECU's set and memory speeds (`21D3` B,
+`vehicle.cruise_set_speed` / `.cruise_memory_speed`) are true km/h, so before this change the strip
+showed `50` while the needle held about 55. Every cruise speed the driver reads is now in speedometer
+units, so the number equals the needle while the car holds it: the strip's cruise slot, the `SET nn`
+chip and the SOLICITED MONITOR rows (`SET SPD`, `RES SPD`). All go through one function,
+`speedo.SPEEDO.display_kmh` (`read_inputs` for the scene). The state, the alerts, the time gap and the
+perception feed (`cruise_set_speed_mps`) keep true km/h. No screen takes a speed typed by the driver.
+
+Relation (base model): `display = 1.075 x true + 1.0` km/h.
+
+| Evidence | Result |
+|---|---|
+| 2026-11-13 drive: 0x0B4 (`tests/fixtures/fuel_drive_2026-11-13.csv.gz`) against `FE:24` (`docs/data/bean/2026-11-13_drive_ig_on.ndjson.gz`), aligned on the `FE:26` changes (395 of 400 match), steady samples (\|dv/dt\| < 0.5 km/h/s over 2 s, 15..52 km/h true) | least squares 1.068..1.082 x + 0.85..1.24 depending on the steadiness threshold and a 0..0.25 s lag (n = 56..184, rms 0.3..0.5 km/h); 1.075 x + 1.0 is the middle. As `tests/test_speedo.py` rebuilds it (n = 84): 1.080 x + 0.92, rms 0.4 km/h; the rounded model equals `FE:24` on 77 % of the samples and is never 2 off (1.12 x: 69 %). The "12 %" (0x0B4 = 0.891 x `FE:24`) is the through-zero ratio of the same data, dominated by town speeds: by band the ratio falls from 1.13 at 15..25 km/h to 1.10 at 45 km/h, i.e. a gain plus an offset |
+| 2026-11-16 cruise drive (BEAN `FE:24` during the holds of [BEAN_SIGNALS.md](BEAN_SIGNALS.md) §1) | B 45 (SET 45, 21:20:28..21:21:15): the speedometer at 49 most of the time, 50 briefly; B 42 (21:21:21..21:23:07): 46, 47 briefly. The model at B gives 49 and 46; at B + 0.5 (the internal value is floored to B) it would give 50 and 47, and 1.12 x B gives 50 and 47. So B itself is converted |
+
+There are no data above 52 km/h true. The MFD therefore learns the car's curve while driving: every
+0.5 s of steady driving (\|dv/dt\| <= 0.5 km/h/s, both speeds known, true >= 20 km/h) adds the
+residual `FE:24 - model(true)` to a 10 km/h band (running mean, window 200 samples); a band counts
+after 20 samples (about 10 s). The correction at a speed is interpolated between counted bands
+up to 30 km/h apart, else taken from a counted band within 10 km/h, else none (model only). Nothing is
+stored: each start begins with the model.
+
+Stability: a raw value's number is computed once and held. It is recomputed only once, when a value
+first shown from the model alone becomes covered by a counted band (one step, e.g. 109 -> 110 a
+few seconds into a 100 km/h cruise); further learning does not move it. The held numbers are dropped
+when no cruise speed is left (main switch off, memory cleared), so the next cruise starts fresh.
+
+Tests: `tests/test_speedo.py` (the fit from the repo data, the two cruise holds, learning, holding,
+steadiness), `tests/test_mfd_scene.py` (inputs, chip, strip, solicited monitor). The demo's
+speedometer (`demo.state_at`) uses the same model.
 
 ### 6.3 Signs (`scene/signs.py`)
 

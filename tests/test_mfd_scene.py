@@ -26,6 +26,7 @@ from cyberpunk_computer.ui.scene.inputs import (  # noqa: E402
     SCENE_EVENT, SceneFeed, SceneInputs, parse_scene, parse_signs, read_inputs)
 from cyberpunk_computer.ui.scene.model import Camera, get_model  # noqa: E402
 from cyberpunk_computer.ui.scene.powerbox import PowerHistory, StatusStrip  # noqa: E402
+from cyberpunk_computer.ui.scene.speedo import SPEEDO  # noqa: E402
 
 SIZE = (480, 240)
 
@@ -585,13 +586,16 @@ def test_cruise_slot_states():
     assert view(False, False, None, None) == ("OFF", "--", "")
     assert view(False, True, None, 70) == ("READY", "70", "mem")
     assert view(True, True, 80, 70) == ("ON", "80", "set")
+    SPEEDO.reset()
     st = AppState()
     inp = read_inputs(st)
     assert inp.cruise_main is None and inp.cruise_set_kmh is None and inp.cruise_gap is None
     st = replace(st, vehicle=replace(st.vehicle, cruise_active=True, cruise_main_switch=True,
                                      cruise_set_speed=80, cruise_memory_speed=80))
     inp = read_inputs(st)
-    assert inp.cruise_active and inp.cruise_main is True and inp.cruise_set_kmh == 80
+    # 21D3 80 km/h true -> 87 on the speedometer (speedo.py base model)
+    assert inp.cruise_active and inp.cruise_main is True and inp.cruise_set_kmh == 87
+    assert inp.cruise_mem_kmh == 87
     strip = StatusStrip((194, 21), PowerHistory(clock=lambda: 0.0))
     a = pygame.image.tobytes(strip.render(1.0, 0.6, 5, False, True, 60), "RGB")
     b = pygame.image.tobytes(strip.render(1.0, 0.6, 5, False, True, 60, True, True, 80, 80), "RGB")
@@ -2358,3 +2362,80 @@ def test_the_backend_passes_the_views_heading_to_the_screen():
     o = view_to_scene(dict(msg, objects=[old]))["objs"][0]          # an integrator before 2026-11-27: no heading
     assert "h" not in o and "hm" not in o and "ln" not in o
 
+
+
+# ── cruise speeds in speedometer units (speedo.py, docs/MFD_MAIN_SCREEN.md) ──
+
+def _cruise_state(set_kmh=None, mem_kmh=None, active=True, real=45.0, display=49.0):
+    st = AppState()
+    return replace(st, vehicle=replace(st.vehicle, real_speed_kmh=real, display_speed_kmh=display,
+                                       gear=GearPosition.DRIVE, ready_mode=True, cruise_main_switch=True,
+                                       cruise_active=active, cruise_set_speed=set_kmh,
+                                       cruise_memory_speed=mem_kmh))
+
+
+def test_cruise_inputs_in_speedometer_units_physical_speed_untouched():
+    SPEEDO.reset()
+    inp = read_inputs(_cruise_state(45, 45))
+    # 2026-11-16: the speedometer held 49 at 21D3 B 45
+    assert (inp.cruise_set_kmh, inp.cruise_mem_kmh) == (49, 49)
+    assert inp.real_speed_kmh == 45.0 and inp.speed_kmh == 49.0
+    inp = read_inputs(_cruise_state(None, 42, active=False))
+    assert (inp.cruise_set_kmh, inp.cruise_mem_kmh) == (None, 46)   # 46 at B 42
+    inp = read_inputs(_cruise_state(None, None, active=False))
+    assert (inp.cruise_set_kmh, inp.cruise_mem_kmh) == (None, None)
+
+
+def test_set_chip_shows_the_speedometer_value():
+    from cyberpunk_computer.ui.scene.render import SceneRenderer
+    from cyberpunk_computer.ui.scene.tuning import Tuning
+    SPEEDO.reset()
+    inp = read_inputs(_cruise_state(50, 50))
+    assert inp.cruise_set_kmh == 55
+    r = SceneRenderer((238, 216), tuning=Tuning({"show_speed": True}))
+    d = SceneDirector()
+    step(d, inp, 1.0)
+    r.render(d, inp, 1.0)
+    labels = {k[0] for k in r._text}
+    assert "SET 55" in labels and "SET 50" not in labels
+
+
+def test_cruise_slot_shows_the_speedometer_value():
+    SPEEDO.reset()
+    for mods, want, kind in (({"cruise_main_switch": True, "cruise_active": True, "cruise_set_speed": 50}, "55", "set"),
+                             ({"cruise_main_switch": True, "cruise_memory_speed": 70}, "76", "mem")):
+        sim = demo.Sim(mods={"cruise": mods})
+        sim.run_to(19.5)
+        surf = pygame.Surface(SIZE)
+        sim.frame(surf)
+        page = sim.screen.scene_page
+        inp = page.inputs
+        assert StatusStrip.cruise_view(inp.cruise_active, inp.cruise_main, inp.cruise_set_kmh,
+                                       inp.cruise_mem_kmh)[1:] == (want, kind)
+        assert any(k[0] == want for k in page.strip._text)
+
+
+def test_solicited_monitor_shows_the_speedometer_value(monkeypatch):
+    from types import SimpleNamespace as NS
+    from cyberpunk_computer.ui.screens import solicited_monitor_screen as sm
+    SPEEDO.reset()
+    seen = []
+    real_get_font = sm.get_font
+
+    class Rec:
+        def __init__(self, f):
+            self.f = f
+
+        def render(self, text, *a, **k):
+            seen.append(text)
+            return self.f.render(text, *a, **k)
+
+        def __getattr__(self, name):
+            return getattr(self.f, name)
+
+    monkeypatch.setattr(sm, "get_font", lambda *a, **k: Rec(real_get_font(*a, **k)))
+    store = NS(state=_cruise_state(80, 70))
+    scr = sm.SolicitedMonitorScreen(SIZE, None, store)
+    scr.render(pygame.Surface(SIZE))
+    assert "87 km/h" in seen and "76 km/h" in seen
+    assert "80 km/h" not in seen and "70 km/h" not in seen

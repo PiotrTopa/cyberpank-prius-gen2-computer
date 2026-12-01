@@ -36,6 +36,7 @@ from typing import Tuple, Optional
 from .base import Screen
 from ..colors import COLORS
 from ..fonts import get_title_font, get_mono_font, get_font
+from ..scene.speedo import SPEEDO
 from ...input.manager import InputEvent as IE
 from ...state.store import Store
 
@@ -254,8 +255,9 @@ class SolicitedMonitorScreen(Screen):
         # Cruise set speed
         lbl = font_label.render("SET SPD", True, COLORS["text_secondary"])
         surface.blit(lbl, (right_x, ry))
-        if v.cruise_set_speed is not None and v.cruise_set_speed > 0:
-            val_surf = font_value.render(f"{v.cruise_set_speed} km/h", True, COLORS["green_bright"])
+        set_kmh = SPEEDO.display_kmh(v.cruise_set_speed)      # speedometer units (speedo.py)
+        if set_kmh:
+            val_surf = font_value.render(f"{set_kmh} km/h", True, COLORS["green_bright"])
         else:
             val_surf = font_value.render("--", True, COLORS["text_dim"])
         surface.blit(val_surf, (right_x + col_width - val_surf.get_width(), ry))
@@ -264,8 +266,9 @@ class SolicitedMonitorScreen(Screen):
         # Cruise memory speed
         lbl = font_label.render("RES SPD", True, COLORS["text_secondary"])
         surface.blit(lbl, (right_x, ry))
-        if v.cruise_memory_speed is not None and v.cruise_memory_speed > 0:
-            val_surf = font_value.render(f"{v.cruise_memory_speed} km/h", True, COLORS["cyan_bright"])
+        mem_kmh = SPEEDO.display_kmh(v.cruise_memory_speed)
+        if mem_kmh:
+            val_surf = font_value.render(f"{mem_kmh} km/h", True, COLORS["cyan_bright"])
         else:
             val_surf = font_value.render("--", True, COLORS["text_dim"])
         surface.blit(val_surf, (right_x + col_width - val_surf.get_width(), ry))
