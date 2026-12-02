@@ -267,6 +267,146 @@ def test_description_and_quality_tables_are_consistent():
     assert set(SIGNAL_QUALITY.values()) <= {"good", "uncalibrated", "unverified"}
 
 
+# ── driver log: brake pressure, displayed speed, powertrain ─────────────────
+
+PT = V11 + ["powertrain"]
+
+
+def _powertrain_frames(tap, t, rpm_count=51, soc=(0, 106), cur=(0, 156), volt=218, ev=False):
+    # bytes as recorded on the car (2026-11-17 16:38 / 16:15 trips)
+    tap.on_frame(0x348, bytes([4, 96, rpm_count, 0, 8, 240]), 0, 0.0, t)
+    tap.on_frame(0x3CB, bytes([101, 100, soc[0], soc[1], 18, 16, 42]), 0, 0.0, t)
+    tap.on_frame(0x03B, bytes([cur[0], cur[1], volt >> 8, volt & 0xFF, 0]), 0, 0.0, t)
+    tap.on_frame(0x529, bytes([39, 0, 0, 132, 64 if ev else 0, 0]), 0, 0.0, t)
+
+
+def test_brake_pressure_from_0x030_and_displayed_speed():
+    tap = CanMotionTap()
+    cfg = PositionFeederConfig()
+    t = 100.0
+    _frames(tap, t, brake=True)
+    tap.on_frame(0x030, bytes([4, 0, 0, 0, 107, 32, 0, 199]), 0, 0.0, t)     # pedal pressed (E = 107)
+    c = tap.controls(t + 0.1, cfg)
+    assert c["brake_pressure"] == pytest.approx(107 / 127, abs=1e-3)
+    assert c["quality"]["brake_pressure"] == "uncalibrated"
+    tap.on_frame(0x030, bytes([132, 0, 0, 0, 0, 32, 0, 220]), 0, 0.0, t + 0.2)  # released
+    assert tap.controls(t + 0.3, cfg)["brake_pressure"] == 0.0
+    tap.on_frame(0x030, bytes([4, 0, 0, 0, 0xFF, 32, 0, 0]), 0, 0.0, t + 0.3)   # out of range: clamped to 1
+    assert tap.controls(t + 0.3, cfg)["brake_pressure"] == 1.0
+    assert "brake_pressure" not in tap.controls(t + 0.9, cfg) if tap.controls(t + 0.9, cfg) else True
+    # displayed speed: from the state (BEAN FE:24), in motion only with the vehicle API and while fresh
+    m = tap.sample(t, cfg, full=True)
+    assert "speed_display_mps" not in m
+    tap.set_state_value("speed_display_mps", 40 / 3.6, t)
+    m = tap.sample(t, cfg, full=True)
+    assert m["speed_display_mps"] == pytest.approx(11.111, abs=1e-3) and "speed_display_mps" not in m["quality"]
+    assert "speed_display_mps" not in tap.sample(t, cfg, full=False)
+    tap.set_state_value("speed_display_mps", None)
+    assert "speed_display_mps" not in tap.sample(t, cfg, full=True)
+
+
+def test_powertrain_decode():
+    tap = CanMotionTap()
+    cfg = PositionFeederConfig()
+    t = 100.0
+    _powertrain_frames(tap, t)                                   # not decoded unless a receiver wants them
+    assert tap.powertrain(t, cfg) is None and tap.rpm is None and tap.hv_power is None
+    tap.want_powertrain = True
+    _powertrain_frames(tap, t)
+    p = tap.powertrain(t + 0.1, cfg)
+    assert (p["type"], p["source"], p["ts_mono_ns"]) == ("powertrain", "prius-can", int(t * 1e9))
+    assert (p["engine_rpm"], p["engine_on"], p["ev_mode"]) == (51 * 25, True, False)
+    assert p["soc"] == pytest.approx(0.53)                       # 106 / 2 = 53 %
+    assert p["hv_power_kw"] == pytest.approx(15.6 * 218 / 1000, abs=0.05)
+    assert p["quality"] == {"ev_mode": "unverified"}
+    # ICE stopped, charging (current 0xF3C = -19.6 A), EV mode on
+    tap2 = CanMotionTap()
+    tap2.want_powertrain = True
+    _powertrain_frames(tap2, t, rpm_count=0, cur=(15, 60), volt=220, ev=True)
+    p = tap2.powertrain(t, cfg)
+    assert (p["engine_rpm"], p["engine_on"], p["ev_mode"]) == (0, False, True)
+    assert p["hv_power_kw"] == pytest.approx(-19.6 * 220 / 1000, abs=0.05)
+    # stale: fast frames after 0.5 s, the 1 Hz 0x529 after 3 s
+    p = tap2.powertrain(t + 1.0, cfg)
+    assert set(p) == {"ev_mode", "quality", "type", "ts_mono_ns", "source"}
+    assert tap2.powertrain(t + 3.5, cfg) is None
+
+
+def test_hv_power_is_a_short_mean():
+    tap = CanMotionTap()
+    tap.want_powertrain = True
+    t = 100.0
+    for i in range(50):                                          # 0.4 s at 125 Hz: 0, +20 A alternating
+        tap.on_frame(0x03B, bytes([0, 200 if i % 2 else 0, 0, 200, 0]), 0, 0.0, t + i * 0.008)
+    kw = tap.hv_power[0]
+    assert 1.5 < kw < 2.5                                        # mean of 0 and 4 kW, not a single frame
+    tap.on_frame(0x03B, bytes([0, 100, 0, 200, 0]), 0, 0.0, t + 5.0)   # after a gap: restarts at the frame
+    assert tap.hv_power == (pytest.approx(2.0), t + 5.0)
+
+
+def test_powertrain_only_to_a_receiver_that_accepts_it():
+    for accepts in (V1, V11):
+        c, tap, feed, f = _feeder(accepts)
+        for _ in range(5):
+            _frames(tap, c.t)
+            _powertrain_frames(tap, c.t)
+            f.step(c.t)
+            c.tick(0.1)
+        assert not _of(feed, "powertrain") and f.status(c.t)["powertrain_sent"] == 0
+        assert tap.want_powertrain is False and tap.rpm is None
+    c, tap, feed, f = _feeder(PT)
+    for _ in range(30):                                          # 3 s, nothing changes: once a second
+        _frames(tap, c.t)
+        _powertrain_frames(tap, c.t)
+        f.step(c.t)
+        c.tick(0.1)
+    assert 3 <= len(_of(feed, "powertrain")) <= 4
+    n = len(_of(feed, "powertrain"))
+    _frames(tap, c.t)
+    _powertrain_frames(tap, c.t, rpm_count=0)                    # the ICE stops: out in the same cycle
+    f.step(c.t)
+    pt = _of(feed, "powertrain")
+    assert len(pt) == n + 1 and pt[-1]["engine_on"] is False
+    assert f.status(c.t)["powertrain_sent"] == n + 1
+    # the controls of a car that sends 0x030 carry the pressure
+    tap.on_frame(0x030, bytes([4, 0, 0, 0, 30, 32, 0, 122]), 0, 0.0, c.t)
+    c.tick(0.1)
+    _frames(tap, c.t)
+    f.step(c.t)
+    assert _of(feed, "controls")[-1]["brake_pressure"] == pytest.approx(30 / 127, abs=1e-3)
+
+
+def test_service_tick_passes_displayed_speed_and_turn_signal():
+    import tempfile
+    from types import SimpleNamespace as NS
+    from cyberpunk_computer.backend.service import BackendConfig, BackendService
+    from cyberpunk_computer.state.store import Store
+
+    class Twin:
+        store = Store()
+
+    svc = BackendService(BackendConfig(position_config=PositionFeederConfig(enabled=True, rundir=tempfile.mkdtemp())))
+    twin = Twin()
+    tap = svc._wire_position_feeder(twin)
+    svc.roadsense_power = None
+    veh = NS(cruise_set_speed=None, cruise_active=False, display_speed_kmh=None, turn_signal=None,
+             turn_signal_source=None)
+    svc.twin = NS(store=NS(state=NS(vehicle=veh, climate=NS(outside_temp=None))))
+    svc._position_feeder_tick()
+    assert "speed_display_mps" not in tap.state_values and tap.turn_signal is None   # no BEAN, no lamp source
+    veh.display_speed_kmh, veh.turn_signal, veh.turn_signal_source = 54.0, "hazard", "satellite"
+    svc._position_feeder_tick()
+    assert tap.state_values["speed_display_mps"][0] == pytest.approx(15.0) and tap.turn_signal[0] == "both"
+    veh.turn_signal = None                                       # the source reports: off
+    svc._position_feeder_tick()
+    assert tap.turn_signal[0] == "off"
+
+
+def test_driver_log_tables_are_consistent():
+    assert set(PROVIDES["powertrain"]) <= set(SIGNAL_QUALITY)
+    assert {"speed_display_mps", "brake_pressure"} <= set(SIGNAL_QUALITY)
+
+
 def test_camera_mount_env(monkeypatch):
     from cyberpunk_computer.backend.__main__ import _build_position
     monkeypatch.setenv("BACKEND_POSITION_FEEDER", "1")

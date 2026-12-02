@@ -28,7 +28,10 @@ the roadsense at the other end, read from its hello reply on every connection:
   ``quality`` per signal, ``controls`` (brake, accelerator, cruise, turn
   signal hook), ``body`` (lamps, door, outside temperature), the static
   ``vehicle`` description once per connection, and ``objects`` for range
-  sensors (hook, nothing feeds it yet).
+  sensors (hook, nothing feeds it yet);
+* a receiver whose hello ``accepts`` lists ``powertrain`` (chris-integrator
+  with the driver log): also ``powertrain`` (ICE on / rpm, EV mode, HV SOC
+  and power), on change and at least once a second.
 
 Data flow:
 
@@ -178,15 +181,36 @@ SIGNAL_QUALITY: Dict[str, str] = {
     "high_beam": "unverified",        # 0x57F bit 0x08: public decode, seen only during a flash
     "door_open": "good",              # 0x57F D bit 7
     "outside_temp_c": "good",         # AVC-LAN E0 5D F7 (the display's own value)
+    # driver-log additions (2026-12-02, docs/POSITION_FEEDER.md section 3)
+    "speed_display_mps": "good",      # BEAN FE:24, the speedometer's own value (integer km/h, ~0.5 s behind 0x0B4)
+    "brake_pressure": "uncalibrated",     # 0x030 E / 127: r 0.91-0.97 against deceleration, unit unknown
+    # `powertrain` (sent only to a receiver whose hello accepts it)
+    "engine_on": "good",              # 0x348 rpm >= 400 (the backend's engine-running threshold)
+    "engine_rpm": "good",             # 0x348 C x 25: r 0.995-0.999 against BEAN FE:26, median difference 0
+    "ev_mode": "unverified",          # 0x529 E bit 6: one EV episode seen, matched by AVC E4 5F B8
+    "soc": "good",                    # 0x3CB (256C + D) / 2 %: r 1.000 against solicited 21CE
+    "hv_power_kw": "good",            # 0x03B current x voltage: current r 0.99, slope 0.99-1.03 against 21CE
 }
 PROVIDES: Dict[str, List[str]] = {
     "gnss": ["lat", "lon", "hacc_m", "speed_mps", "course_deg", "sats"],
     "motion": ["speed_mps", "gear", "wheel_speeds_mps", "steering_wheel_deg", "yaw_rate_rps",
-               "accel_long_mps2", "accel_lat_mps2"],
-    "controls": ["brake", "accelerator", "cruise", "cruise_set_speed_mps"],
+               "accel_long_mps2", "accel_lat_mps2", "speed_display_mps"],
+    "controls": ["brake", "brake_pressure", "accelerator", "cruise", "cruise_set_speed_mps"],
     "body": ["low_beam", "high_beam", "parking_lights", "fog_front", "door_open", "outside_temp_c"],
+    "powertrain": ["engine_on", "engine_rpm", "ev_mode", "soc", "hv_power_kw"],
 }
 VEHICLE_API_TYPES = ("controls", "body", "vehicle")     # in mapd's hello `accepts` = vehicle input API 1.1
+POWERTRAIN_TYPE = "powertrain"      # sent only when the receiver's hello `accepts` lists it
+# Brake pedal, CAN 0x030 byte E: 0..127 (127 = the largest value on every
+# 2026-11-17 drive, a hard press at standstill). brake_pressure = E / 127.
+BRAKE_PRESSURE_FULL = 127
+# Engine turning: 0x348 rpm at or above this (the backend's engine gate uses
+# rpm > 400 as well, comm/engine_gate.py).
+ENGINE_ON_RPM = 400
+# 0x03B comes at ~125 Hz with inverter ripple (a single frame is 0.74 kW rms
+# off the 100 ms mean on the 2026-11-17 16:38 drive): the power sent is an
+# exponential mean with this time constant (0.39 kW rms off).
+HV_POWER_TAU_S = 0.1
 
 
 @dataclass
@@ -214,6 +238,7 @@ class PositionFeederConfig:
     vehicle_api: bool = True               # use it when mapd's hello offers it (False = always speak v1)
     controls_repeat_s: float = 1.0         # `controls`: on every change and this often
     body_repeat_s: float = 5.0             # `body`: on every change and this often
+    powertrain_repeat_s: float = 1.0       # `powertrain` (receiver accepts it): on every change and this often
     fast_stale_s: float = 0.5              # brake / pedal / gear-cruise frames older than this are left out
     slow_stale_s: float = 3.0              # 1 Hz frames (lamps, cruise main switch) older than this are left out
     state_stale_s: float = 5.0             # values pushed from the backend state older than this are left out
@@ -298,7 +323,8 @@ class CanMotionTap:
     """
 
     IDS = frozenset((0x0B4, 0x120, 0x0B1, 0x0B3, 0x025, 0x022,
-                     0x023, 0x230, 0x244, 0x5C8, 0x57F))
+                     0x023, 0x230, 0x244, 0x5C8, 0x57F,
+                     0x030, 0x348, 0x3CB, 0x03B, 0x529))
 
     def __init__(self) -> None:
         self.speed: Optional[Tuple[float, float]] = None          # (km/h, t_mono)
@@ -317,6 +343,15 @@ class CanMotionTap:
         self.cruise_engaged: Optional[Tuple[bool, float]] = None  # 0x120 E bit 7
         self.cruise_main: Optional[Tuple[bool, float]] = None     # 0x5C8 C bit 4
         self.lamps: Optional[Tuple[int, bool, float]] = None      # (0x57F lamp byte, a door is open, t_mono)
+        self.brake_pos: Optional[Tuple[float, float]] = None      # 0x030 E / 127 (0..1)
+        # powertrain (driver log): ICE rpm, SOC, HV power, EV mode
+        self.rpm: Optional[Tuple[int, float]] = None              # 0x348 C x 25
+        self.soc: Optional[Tuple[float, float]] = None            # 0x3CB (256C + D) / 2 %, as 0..1
+        self.hv_power: Optional[Tuple[float, float]] = None       # 0x03B V x I kW, mean over HV_POWER_TAU_S
+        self.ev_mode: Optional[Tuple[bool, float]] = None         # 0x529 E bit 6
+        # the powertrain frames (~160 a second, 0x03B alone ~125) are decoded only
+        # while the receiver takes `powertrain` (the feeder sets this per connection)
+        self.want_powertrain = False
         # values that only the backend state has (set_state_value): name -> (value, t_mono)
         self.state_values: Dict[str, Tuple[Any, float]] = {}
         self.gyro_offsets: Tuple[float, float] = GYRO_OFFSETS     # learned at standstill
@@ -368,6 +403,32 @@ class CanMotionTap:
         elif can_id == 0x5C8:
             if len(data) >= 3:
                 self.cruise_main = (bool(data[2] & 0x10), t)
+        elif can_id == 0x03B:               # ~125 Hz: HV battery current (12-bit signed, 0.1 A, + = discharge) x V
+            if self.want_powertrain and len(data) >= 4:
+                raw = ((data[0] & 0x0F) << 8) | data[1]
+                if raw > 0x7FF:
+                    raw -= 0x1000
+                kw = raw * 0.1 * ((data[2] << 8) | data[3]) / 1000.0
+                hp = self.hv_power
+                if hp is None or not 0.0 <= t - hp[1] <= 1.0:
+                    self.hv_power = (kw, t)
+                else:
+                    k = min(1.0, (t - hp[1]) / HV_POWER_TAU_S)
+                    self.hv_power = (hp[0] + k * (kw - hp[0]), t)
+        elif can_id == 0x030:
+            if len(data) >= 5:
+                self.brake_pos = (min(data[4], BRAKE_PRESSURE_FULL) / BRAKE_PRESSURE_FULL, t)
+        elif can_id == 0x348:
+            if self.want_powertrain and len(data) >= 3:
+                self.rpm = (data[2] * 25, t)
+        elif can_id == 0x3CB:
+            if self.want_powertrain and len(data) >= 4:
+                soc = ((data[2] << 8) | data[3]) / 200.0
+                if soc <= 1.0:
+                    self.soc = (soc, t)
+        elif can_id == 0x529:
+            if self.want_powertrain and len(data) >= 5:
+                self.ev_mode = (bool(data[4] & 0x40), t)
         else:                               # 0x57F: lamps + "a door is open" (gateway copy of BEAN FE:7F)
             if len(data) >= 4:
                 self.lamps = (data[1], bool(data[3] & 0x80), t)
@@ -444,6 +505,9 @@ class CanMotionTap:
             if ac is not None and abs(ac[2] - t) <= cfg.pair_s:
                 m["accel_long_mps2"] = round(ac[0], 3)
                 m["accel_lat_mps2"] = round(ac[1], 3)
+            sd = self.state_values.get("speed_display_mps")      # BEAN FE:24 via the backend state
+            if sd is not None and now - sd[1] <= cfg.state_stale_s and 0.0 <= float(sd[0]) <= 120.0:
+                m["speed_display_mps"] = round(float(sd[0]), 3)
             q = {k: v for k, v in _motion_quality(cfg).items() if k in m and v != "good"}
             if q:
                 m["quality"] = q
@@ -459,6 +523,9 @@ class CanMotionTap:
         b = self.brake
         if b is not None and now - b[1] <= cfg.fast_stale_s:
             m["brake"], t = b[0], max(t, b[1])
+        bp = self.brake_pos
+        if bp is not None and now - bp[1] <= cfg.fast_stale_s:
+            m["brake_pressure"], t = round(bp[0], 3), max(t, bp[1])
         p = self.pedal
         if p is not None and now - p[1] <= cfg.fast_stale_s:
             m["accelerator"], t = round(p[0], 3), max(t, p[1])
@@ -504,6 +571,35 @@ class CanMotionTap:
         if q:
             m["quality"] = q
         m.update(type="body", ts_mono_ns=int(t * 1e9), source=MOTION_TAG)
+        return m
+
+    def powertrain(self, now: float, cfg: PositionFeederConfig) -> Optional[Dict[str, Any]]:
+        """The ``powertrain`` message (ICE, HV battery, EV mode), or None when
+        nothing is fresh. Fast frames (0x348 ~24 Hz, 0x3CB 10 Hz, 0x03B
+        ~125 Hz) are left out after ``fast_stale_s``, the 1 Hz 0x529 after
+        ``slow_stale_s``. ``ts_mono_ns`` is the receipt time of the newest
+        frame in it."""
+        m: Dict[str, Any] = {}
+        t = 0.0
+        r = self.rpm
+        if r is not None and now - r[1] <= cfg.fast_stale_s:
+            rpm = min(10000, r[0])
+            m["engine_rpm"], m["engine_on"], t = rpm, rpm >= ENGINE_ON_RPM, max(t, r[1])
+        s = self.soc
+        if s is not None and now - s[1] <= cfg.fast_stale_s:
+            m["soc"], t = round(s[0], 3), max(t, s[1])
+        hp = self.hv_power
+        if hp is not None and now - hp[1] <= cfg.fast_stale_s:
+            m["hv_power_kw"], t = round(max(-100.0, min(100.0, hp[0])), 1), max(t, hp[1])
+        ev = self.ev_mode
+        if ev is not None and now - ev[1] <= cfg.slow_stale_s:
+            m["ev_mode"], t = ev[0], max(t, ev[1])
+        if not m:
+            return None
+        q = {k: v for k, v in SIGNAL_QUALITY.items() if k in m and v != "good"}
+        if q:
+            m["quality"] = q
+        m.update(type=POWERTRAIN_TYPE, ts_mono_ns=int(t * 1e9), source=MOTION_TAG)
         return m
 
     def _gyro_zero(self, gy: Tuple[int, int, float], kmh: float, now: float,
@@ -1161,11 +1257,12 @@ class PositionFeeder:
         self._was_connected = False
         self.suspended: Optional[str] = None
         self.counts = {"motion": 0, "gnss": 0, "none": 0, "reset": 0,
-                       "controls": 0, "body": 0, "vehicle": 0, "objects": 0}
+                       "controls": 0, "body": 0, "vehicle": 0, "objects": 0, "powertrain": 0}
         # roadsense vehicle input API 1.1 (per connection, from mapd's hello)
         self._described_conn: Optional[int] = None      # feed.connects of the connection the description went to
         self._last_controls: Tuple[Optional[Dict[str, Any]], float] = (None, -1e9)
         self._last_body: Tuple[Optional[Dict[str, Any]], float] = (None, -1e9)
+        self._last_powertrain: Tuple[Optional[Dict[str, Any]], float] = (None, -1e9)
         self._sensors: List[Dict[str, Any]] = []        # range-sensor mounts for the description (set_sensors)
         self._objects: deque = deque(maxlen=8)          # scans waiting to go out (submit_objects)
         # roadsense position-input `reset` owed to mapd after a synthetic
@@ -1363,20 +1460,28 @@ class PositionFeeder:
     def _vehicle(self, now: float) -> None:
         """Description once per connection, `controls` / `body` on change and
         as a heartbeat, pending range-sensor scans. Only with a roadsense that
-        accepts them."""
+        accepts them. `powertrain` (driver log) the same way, and only when
+        the receiver's hello lists it in `accepts` (an integrator without it
+        answers an unknown type with an error)."""
         if not self.vehicle_api():
             self._objects.clear()
+            if self.tap is not None:
+                self.tap.want_powertrain = False
             return
         f = self.feed
         conn = getattr(f, "connects", 0)
         if self._described_conn != conn:
             if self._send(vehicle_description(self.cfg, self._sensors), "vehicle"):
                 self._described_conn = conn
-                self._last_controls = self._last_body = (None, -1e9)
+                self._last_controls = self._last_body = self._last_powertrain = (None, -1e9)
         tap = self.tap
         if tap is not None:
-            for kind, build, attr, repeat in (("controls", tap.controls, "_last_controls", self.cfg.controls_repeat_s),
-                                              ("body", tap.body, "_last_body", self.cfg.body_repeat_s)):
+            kinds = [("controls", tap.controls, "_last_controls", self.cfg.controls_repeat_s),
+                     ("body", tap.body, "_last_body", self.cfg.body_repeat_s)]
+            tap.want_powertrain = POWERTRAIN_TYPE in (getattr(f, "accepts", None) or ())
+            if tap.want_powertrain:                 # a receiver that knows the type
+                kinds.append((POWERTRAIN_TYPE, tap.powertrain, "_last_powertrain", self.cfg.powertrain_repeat_s))
+            for kind, build, attr, repeat in kinds:
                 m = build(now, self.cfg)
                 if m is None:
                     continue
@@ -1508,6 +1613,7 @@ class PositionFeeder:
                 "server": (getattr(f, "server", None) or {}).get("server"),
                 "vehicle_api": self.vehicle_api(),
                 "controls_sent": self.counts["controls"], "body_sent": self.counts["body"],
+                "powertrain_sent": self.counts["powertrain"],
                 "vehicle_sent": self.counts["vehicle"], "objects_sent": self.counts["objects"],
                 "motion": motion, "gnss": self.source.status(now)}
 

@@ -35,7 +35,7 @@ Nothing is imported from roadsense; the e2e test runs the roadsense checkout as 
 ## 2. Data flow and rules
 
 ```
-panda reader thread ─on_frame tee─▶ CanMotionTap (latest 0x0B4, 0x120, 0x0B1, 0x0B3, 0x025, 0x022, 0x023, 0x230, 0x244, 0x5C8, 0x57F + receipt time)
+panda reader thread ─on_frame tee─▶ CanMotionTap (latest 0x0B4, 0x120, 0x0B1, 0x0B3, 0x025, 0x022, 0x023, 0x230, 0x244, 0x5C8, 0x57F, 0x030 + receipt time; 0x348, 0x3CB, 0x03B, 0x529 only while the receiver takes `powertrain`)
 backend loop ─set_state_value─────▶ CanMotionTap (cruise set speed, outside temperature: only the state has them)
                     └────────────▶ ingress (unchanged)
 head unit ─POST /api/v1/position/gnss─▶ HeadunitGnssSource (validate, time -> CLOCK_MONOTONIC, queue) ─┐
@@ -82,7 +82,7 @@ signal goes out with a quality (section 13).
 | `speed_mps` | CAN 0x0B4 | (256F + G) × 0.01 km/h / 3.6 | verified: true speed (meter trip distance agrees; speedometer +12 %). Not the display speed |
 | `gear` | CAN 0x120 | byte F low nibble 0 P, 1 R, 2 N, 3 D, 4 B; other values: left out; left out when older than 1 s | P/R/N/D verified on 20 shifts; B never observed |
 | `wheel_speeds_mps` `[FL, FR, RL, RR]` | CAN 0x0B1 (front), 0x0B3 (rear): right = A,B, left = C,D | × 0.01 km/h / 3.6; only when both frames are within 0.1 s of the speed frame | unit verified on the 2026-11-13 drive (wheel mean 0.978 × 0x0B4; front/rear (right − left) r = 0.97); left/right labels third-party |
-| `turn_signal` (hook, not fed yet) | `CanMotionTap.set_turn_signal()` | `off` / `left` / `right` / `both`, in the motion message while younger than 1.5 s | the lamps are on BEAN and not decoded; roadsense uses the field as the driver's intent at the next junction (docs/MFD_MAIN_SCREEN.md 7.3) |
+| `turn_signal` (hook, not fed yet) | `CanMotionTap.set_turn_signal()`; since 2026-12-02 the backend loop passes the state's `vehicle.turn_signal` (`io/turn_signal.py`) once a lamp source reports | `off` / `left` / `right` / `both`, in the motion message while younger than 1.5 s | on no bus of this car (docs/BEAN_SIGNALS.md §6, 2026-11-17 test); no lamp source exists yet, so nothing is sent; roadsense uses the field as the driver's intent at the next junction (docs/MFD_MAIN_SCREEN.md 7.3) |
 | `steering_wheel_deg` (opt-in) | CAN 0x025 | 12-bit signed (low nibble of A, B) × 1.5°, positive = left | scale verified by range (±650–660° at the stops); r = 0.95 with the rear wheel-speed yaw, sign consistent with the wheel labels; absolute sign third-party (Toyota convention) |
 | `yaw_rate_rps` (opt-in, `BACKEND_POSITION_YAW=wheels,gyro`) | CAN 0x022, two channels | mean of ((256A + B) − 0x200) and ((256C + D) − 0x200), each minus its standstill offset, × 0.0044 rad/s, positive = left; the offsets (−2 / −7 counts on 2026-11-17) follow the reading whenever speed and all wheels are exactly 0 for 1 s (time constant 3 s) | scale probable, not calibrated: ratio to the rear wheel-speed yaw 0.0042–0.0046 over 15–80 km/h (docs/prius_can.md). mapd uses `yaw_rate_rps` before the wheel speeds, so a 5 % scale error becomes a 5 % heading error per turn until a fix or the map corrects it: not the default until the 360° calibration is done. One count is 0.25 °/s (the wheel-speed difference resolves 0.11 °/s); the gain is at low speed, at standstill and where the rear wheels slip or differ. 0x03A is not a yaw rate |
 
@@ -455,8 +455,9 @@ reads it on every connection:
 |---|---|
 | has `controls`, `body`, `vehicle` (roadsense from 2026-11-17) | `vehicle` once per connection; `motion` with every motion signal and a `quality` per signal; `controls` on a change and once a second; `body` on a change and every 5 s; `objects` when something submits scans; `gnss`, `reset` as before |
 | `gnss`, `motion`, `reset` (older), no reply yet, or `BACKEND_POSITION_VEHICLE_API=0` | exactly the v1 messages of sections 2-5 |
+| the vehicle API and also `powertrain` (chris-integrator with the driver log, 2026-12) | the above plus `powertrain` on a change and at least once a second (section 13.7). Without `powertrain` in `accepts` the type is never sent (an integrator without it answers an unknown type with an error) and its frames are not even decoded |
 
-Status: `vehicle_api` (true / false), `controls_sent`, `body_sent`, `vehicle_sent`, `objects_sent`,
+Status: `vehicle_api` (true / false), `controls_sent`, `body_sent`, `powertrain_sent`, `vehicle_sent`, `objects_sent`,
 `mapd_accepts` (section 6). `motion.yaw_input` names the yaw signals roadsense may use.
 
 ### 13.2 Signal mapping
@@ -474,11 +475,13 @@ State: C = verified on the car, P = probable, G = third-party / guess (docs/priu
 | `yaw_rate_rps` | motion | CAN 0x022, mean of two channels minus standstill offsets | × 0.0044 rad/s, + = left | unverified; uncalibrated with `BACKEND_POSITION_YAW=…,gyro` | scale P (0.0042–0.0046 against the wheel yaw), not calibrated on a full circle. On straights: mean 0.02–0.11 °/s, noise 0.3 °/s |
 | `accel_long_mps2` | motion | CAN 0x023, P − Q | × 0.020 m/s², + = speeding up | uncalibrated | P (r 0.93 against d(speed)/dt); includes the road grade |
 | `accel_lat_mps2` | motion | CAN 0x023, P + Q | × 0.025 m/s², + = left | uncalibrated | P (r 0.95); reads about 0.35 m/s² high, not corrected |
+| `speed_display_mps` | motion | state `vehicle.display_speed_kmh` = BEAN `FE:24` (the meter's own value, integer km/h; null while BEAN is silent) | km/h / 3.6 | good | C (docs/BEAN_SIGNALS.md §4.4). Arrives 0.50–0.55 s after the 0x0B4 frame of the same speed (BEAN 0.5 s period + powerbox batching; 5 drives of 2026-11-17), so it is older than the motion message's `ts_mono_ns`. FE:24 ≈ 1.05–1.08 × true speed + 1–1.7 km/h (median ratio 1.09–1.12) |
 | `brake` | controls | CAN 0x230 D bit 2 | pressed | good | C (85 edges, 99 % within 1.5 s of the BEAN brake bit) |
+| `brake_pressure` | controls | CAN 0x030 E (~160 frames/s) | E / 127 (0..1) | uncalibrated | C as a brake-effort signal (section 13.7): agrees with the 0x230 brake bit in 98.9–99.5 % of samples (E ≥ 1), r 0.91–0.97 against deceleration with the accelerator released; travel or pressure not told apart, no unit |
 | `accelerator` | controls | CAN 0x244 G | G / 200 (0..1) | unverified | G: third-party scaling, unchecked |
 | `cruise` | controls | CAN 0x120 E bit 7 (engaged), 0x5C8 C bit 4 (main switch) | engaged → `active`; main on → `standby`; main off → `off` | good | C (every engage / cancel of 16–17 Nov) |
 | `cruise_set_speed_mps` | controls | state `vehicle.cruise_set_speed` (solicited 21D3 B, 1 Hz), only while `active` | km/h / 3.6 | uncalibrated | C as a number; whole km/h floored from an mph-based value |
-| `turn_signal` | controls (v1: motion) | **hook** `CanMotionTap.set_turn_signal()` | off / left / right / both | (the caller's) | not on any bus; nothing feeds it (section 13.3) |
+| `turn_signal` | controls (v1: motion) | **hook** `CanMotionTap.set_turn_signal()`, fed from the state's `vehicle.turn_signal` once a lamp source reports | off / left / right / both | (the caller's) | not on any bus; no lamp source yet (section 13.3) |
 | `low_beam`, `parking_lights`, `fog_front` | body | CAN 0x57F byte B: 0x20, 0x10, 0x01 | lit | good | C |
 | `high_beam` | body | CAN 0x57F byte B 0x08 | lit | unverified | G: public decode, seen only during a flash |
 | `door_open` | body | CAN 0x57F byte D bit 7 | any door | good | C |
@@ -487,9 +490,10 @@ State: C = verified on the car, P = probable, G = third-party / guess (docs/priu
 | camera mount | vehicle | `BACKEND_POSITION_CAMERA_MOUNT` | x, y, z | | unset: not measured |
 | range-sensor scans | objects | **hook** `PositionFeeder.submit_objects()` / `set_sensors()` | | | no radar yet (section 13.3) |
 
-Not sent, although the car has it: brake pedal travel (0x030 E: it is travel, not pressure, and reads
-0x7F at start-up), MG2 speed, per-door switches, cabin signals. Not on any bus of this car: wipers, rain
-and light sensors, parking brake, rear fog lamp.
+Not sent, although the car has it: MG2 speed, per-door switches, cabin signals, the cruise stalk
+switches (solicited `21D3` E at 1 Hz only). Not on any bus of this car: turn signals, wipers (both
+tested 2026-11-17), rain and light sensors, rear fog lamp. Parking brake: never looked for (section
+13.7).
 
 Freshness: motion signals ride along when their frame is within 0.1 s of the speed frame; brake, pedal and
 0x120 older than 0.5 s, the 1 Hz frames (0x57F, 0x5C8) older than 3 s and state values older than 5 s are
@@ -546,3 +550,73 @@ yaw-rate sensor.
   through the state push is not); `high_beam`; `accelerator` scaling.
 * Sign of `accel_lat_mps2` and its 0.35 m/s² offset; roadsense does not use the accelerations yet.
 * The live rate of `controls` with a moving accelerator (up to the motion rate, 10 per second).
+
+### 13.7 Driver log (2026-12-02)
+
+The integrator records, at 10 Hz, the latest value of every signal the feed carries (its driver log:
+how the owner drives, longitudinal first). Added for it: `motion.speed_display_mps`,
+`controls.brake_pressure` (table 13.2), the state's turn signal into the hook, and the `powertrain`
+message. Evidence: the trip logs of 2026-11-17 (10:09 and 10:24 cruise drive, 15:47, 16:15, 16:38;
+~95 min, panda receipt times, every changed frame logged plus a 0.25 s heartbeat of unchanged ones).
+
+`powertrain` (only to a receiver whose hello `accepts` lists it; `ts_mono_ns` = receipt time of the
+newest frame in it; `source` `prius-can`; on a change and at least every `powertrain_repeat_s` = 1 s;
+the power changes nearly every cycle, so while driving it goes out at the feeder rate):
+
+| Field | Source | Decode | Quality | Evidence |
+|---|---|---|---|---|
+| `engine_rpm` | CAN 0x348 C (~24 Hz) | C × 25, 0..10000 | good | r 0.995–0.999 against BEAN `FE:26`, median difference 0 rpm (5 drives) |
+| `engine_on` | the same | rpm ≥ 400 (the backend's engine-gate threshold) | good | 0x348 reads 0 whenever `FE:26` < 400 and `FE:26` reads 0 whenever 0x348 is 0 (p95 0 both ways) |
+| `soc` | CAN 0x3CB (10 Hz) | (256C + D) / 200, 0..1 | good | r 1.000 against solicited `21CE` A (0.5 %), median difference 0 |
+| `hv_power_kw` | CAN 0x03B (~125 Hz) | current (12-bit signed × 0.1 A, + = discharge) × voltage / 1000, exponential mean τ 0.1 s, −100..100 | good | current r 0.988–0.996, slope 0.99–1.03 against `21CE` B,C over −88..+178 A; voltage C (docs/prius_can.md). A single frame is 0.74 kW rms off the 100 ms mean, the τ 0.1 s mean 0.39 kW |
+| `ev_mode` | CAN 0x529 E bit 6 (1 Hz + immediate copy) | set = EV mode active | unverified | one episode (2026-11-17 16:29:17–16:29:45, ICE off, 24 km/h): the AVC battery frame `E4 5F B8` showed EV (`YY` 0x40) over the same 22 s; no deliberate EV-button test |
+
+Fast frames older than 0.5 s and 0x529 older than 3 s are left out. Cost on the dev box: 0.4–0.7 µs per
+decoded frame; the powertrain frames (~160 a second) are decoded only while the receiver takes the type.
+
+**Native rates** (mode of the frame spacing; most frames carry a changing checksum, so the log keeps
+nearly every one): 0x030 6 ms (~160 /s), 0x03B 8 ms (~125 /s), 0x0B4 / 0x0B1 / 0x0B3 / 0x023 / 0x025
+12–13 ms (~80 /s), 0x022 12 ms (65–68 /s seen), 0x230 24 ms (~42 /s), 0x244 25 ms (40 /s), 0x348 41 ms
+(24 /s), 0x3C8 66 ms, 0x3CA / 0x3CB 100 ms, 0x529 / 0x57F / 0x5C8 1 s.
+
+**Is 10 Hz enough for `controls`?** On the same drives (113 / 78 / 118 ten-second windows above
+5 km/h) the share of the signal variance above 5 Hz is 0.07–0.17 % for the accelerator (0x244 at
+40 Hz) and 0.08–0.10 % for the brake (0x030 E); above 2 Hz 0.4–0.6 % and 0.3–0.4 %. Sampling the
+latest value at 10 Hz and interpolating reproduces the full-rate pedal within 0.002–0.005 rms (one
+pedal count is 0.005), p99 0.006–0.013; 20 Hz gains 0.001–0.002 rms. Brake: 0.001–0.002 rms at both
+rates. No `controls_hz` knob was added: a faster `controls` would carry no information a driver model
+can use; `controls` goes out on every change at the feeder rate as before.
+
+**Brake pressure decode (0x030 E).** 0..127 (127 on every drive, only with the brake bit set; 0x7F
+at start-up is the brake held for READY). Against the 0x230 brake bit (15:47, 16:15, 16:38; 4,290 /
+5,227 / 6,547 samples): E ≥ 1 agrees in 99.5 / 98.9 / 99.1 %; with the bit clear E is 0 at p99 (max
+6–8). E rises 0.1–0.28 s after the switch closes (median) and falls 0.02–0.08 s before it opens.
+Deceleration with the accelerator released above 3 m/s grows with E on all four drives (r 0.91–0.97
+against d(0x0B4)/dt, 0.96–0.97 against 0x023): E 4–10 ≈ 0.3–0.6 m/s², 10–20 ≈ 0.6–0.9, 20–40 ≈
+1.2–1.5, 40+ ≈ 1.8–2.3 (coasting 0.1–0.4). Whether E is travel or pressure is not known; bits of A and F
+switch with the pedal (docs/prius_can.md 0x030; not used).
+
+**Still needs a capture on the car** (the trip log keeps undecoded ids at 1 Hz, so a capture for a new
+id needs that id added to the decoder or a raw panda dump):
+
+* EV mode: press EV at standstill with a warm engine and a high SOC (accepted), then once with a
+  cold engine or low SOC (refused, the "EV mode denied" bits `{F:5-7}`), then accelerate out of it
+  (cancel, `{E:7}`); mark the times. Powertrain CAN, 5 min.
+* Parking brake: IG on, READY, foot parking brake set / released 5 times, 3 s each, with BEAN and
+  powertrain CAN captured. Nobody has looked for it yet.
+* B position of the shift lever: drive at 40–60 km/h, B for 10 s, back to D, 3 times (0x120 F = 4 is
+  third-party, never observed).
+* Steering torque (EPS): no decoded id. At standstill with READY: turn the wheel slowly 90° each way
+  and hold 5 s, then a quick turn, 3 times; then a slow lane change at 50 km/h; raw panda dump of
+  every id at full rate (candidates: 0x262, 0x020, 0x03E, 0x3C9, which the trip log keeps at 1 Hz).
+* Cruise stalk (SET / RES / CANCEL as events): only solicited `21D3` E at 1 Hz sees them; a capture
+  with `21D3` polled at 10 Hz for 2 min while tapping each switch 5 times would show whether a
+  broadcast frame follows the stalk.
+* Accelerator scale: one full-throttle press (kick-down, safe road) to see whether 0x244 G reaches
+  0xC8; the maximum on the 2026-11-17 drives was 160.
+
+Tests (dev box, 2026-12-02): `tests/test_vehicle_feeder.py` 6 new (0x030 / 0x348 / 0x3CB / 0x03B /
+0x529 on recorded bytes, staleness, the τ 0.1 s power mean, `powertrain` only to a receiver that
+accepts it and its frames not decoded otherwise, on change + once a second, the displayed speed and
+turn signal through the backend tick). Full suite (`.venv-fe`): 1957 passed, 10 skipped, 1 failed
+(`test_vehicle_signals_reach_roadsense`, failing before the change as well).

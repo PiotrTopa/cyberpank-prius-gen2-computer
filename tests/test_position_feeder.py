@@ -70,7 +70,7 @@ def _tap_with(t=100.0, kmh=36.0, front=(35.0, 35.1), rear=(35.4, 35.0), steer=-7
     raw = steer & 0xFFF
     tap.on_frame(0x025, bytes([raw >> 8, raw & 0xFF, 0, 0, 0, 0, 0, 0]), 0, 0.0, t - 0.002)
     tap.on_frame(0x120, bytes([0, 0, 0, 0, 16, 0x20 | gear, 0, 0]), 0, 0.0, t - 0.01)
-    tap.on_frame(0x3CB, bytes(8), 0, 0.0, t)              # not ours: ignored
+    tap.on_frame(0x3CA, bytes(8), 0, 0.0, t)              # not ours: ignored (0x3CB is, since the driver log)
     return tap
 
 

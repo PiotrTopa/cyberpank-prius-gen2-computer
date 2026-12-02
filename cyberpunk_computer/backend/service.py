@@ -1032,6 +1032,14 @@ class BackendService:
                 kmh = st.vehicle.cruise_set_speed if st.vehicle.cruise_active else None
                 tap.set_state_value("cruise_set_speed_mps", None if not kmh else kmh / 3.6)
                 tap.set_state_value("outside_temp_c", st.climate.outside_temp)
+                # the speedometer's value (BEAN FE:24); None while BEAN is silent
+                dkmh = st.vehicle.display_speed_kmh
+                tap.set_state_value("speed_display_mps", None if dkmh is None else dkmh / 3.6)
+                # turn signals: only once a lamp source reports (io/turn_signal.py;
+                # no bus of this car carries them, so today this never fires)
+                if st.vehicle.turn_signal_source is not None:
+                    ts = st.vehicle.turn_signal
+                    tap.set_turn_signal("both" if ts == "hazard" else (ts if ts in ("left", "right") else "off"))
             except Exception:  # noqa: BLE001 - never disturb the backend loop
                 logger.exception("position feeder: state values failed")
 
