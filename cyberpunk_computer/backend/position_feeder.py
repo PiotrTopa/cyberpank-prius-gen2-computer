@@ -176,7 +176,7 @@ SIGNAL_QUALITY: Dict[str, str] = {
     "accelerator": "unverified",      # 0x244 G / 200: third-party scaling, unchecked
     "cruise": "good",                 # 0x120 E bit 7 (engaged) + 0x5C8 C bit 4 (main switch), verified 16/17 Nov
     "cruise_set_speed_mps": "uncalibrated",   # 21D3 B: whole km/h floored from an mph-based value
-    "turn_signal": "unverified",      # hook: nothing decodes the lamps yet (indicator-lamp satellite planned)
+    "turn_signal": "unverified",      # light satellite lamp inputs (io/turn_signal.py, 2026-12-09); not yet checked while driving
     "low_beam": "good", "parking_lights": "good", "fog_front": "good",   # 0x57F, confirmed on the car
     "high_beam": "unverified",        # 0x57F bit 0x08: public decode, seen only during a flash
     "door_open": "good",              # 0x57F D bit 7

@@ -22,7 +22,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Tuple
 
 from ..io import (
     DEVICE_POWERBOX_BASE,
@@ -322,6 +322,10 @@ class BackendConfig:
     # exterior lamp is on (state/rules/drl_control.py). Env BACKEND_DRL_*.
     drl_enabled: bool = True
     drl_relay_ch: int = 1
+    # Turn signals from the light satellite's 12 V sense inputs
+    # (io/turn_signal.py): (left, right) input numbers 1..4, None = off.
+    # Env BACKEND_TURN_SIGNAL_INPUTS="2,4" | "off".
+    turn_signal_inputs: Optional[Tuple[int, int]] = (2, 4)
     # Periodic key-off sensor wake: every interval, power the rail and let the
     # listed satellites report (their traffic refreshes the twin). 0 disables.
     # Example: interval=300 + devices=(107,) reads the light sensor every 5 min.
@@ -412,6 +416,7 @@ class BackendService:
         self.satellite_scheduler: Optional[SatelliteScheduler] = None
         self.satellite_supervisor: Optional[SatelliteSupervisor] = None
         self.satellite_registry: Optional[SatelliteRegistry] = None
+        self._turn_signals = None      # io.turn_signal.LightSatelliteTurnSignals
         self._satellite_sup_last: float = 0.0
         self.recorder: Optional[TripRecorder] = None
         self.battery = None         # battery.service.BatteryHealthService
@@ -1035,8 +1040,8 @@ class BackendService:
                 # the speedometer's value (BEAN FE:24); None while BEAN is silent
                 dkmh = st.vehicle.display_speed_kmh
                 tap.set_state_value("speed_display_mps", None if dkmh is None else dkmh / 3.6)
-                # turn signals: only once a lamp source reports (io/turn_signal.py;
-                # no bus of this car carries them, so today this never fires)
+                # turn signals: only while a lamp source reports (io/turn_signal.py:
+                # the light satellite's sense inputs; no bus of this car carries them)
                 if st.vehicle.turn_signal_source is not None:
                     ts = st.vehicle.turn_signal
                     tap.set_turn_signal("both" if ts == "hazard" else (ts if ts in ("left", "right") else "off"))
@@ -1640,6 +1645,10 @@ class BackendService:
             set_gateway=_set_gateway,
         ))
 
+        # The light satellite (106) has one ingress handler; DRL and the turn
+        # signals share it.
+        light_handlers: list = []
+
         # DRL: relay on satellite 106 follows gear + lamp state; the satellite's
         # 5 s STATUS feeds the reported relay state back (desired-vs-reported).
         if cfg.drl_enabled:
@@ -1653,8 +1662,30 @@ class BackendService:
 
             drl_rule = DrlControlRule(send=_drl_send, relay_ch=cfg.drl_relay_ch)
             twin.rules_engine.register(drl_rule)
-            twin.ingress.register_satellite_handler(DRL_DEVICE_ID, drl_rule.on_satellite)
+            light_handlers.append(drl_rule.on_satellite)
             logger.info("DRL control on (satellite %d relay ch%d)", DRL_DEVICE_ID, cfg.drl_relay_ch)
+
+        # Turn signals: the same satellite's sense inputs tap the two lamp
+        # circuits; the tracker turns the blink into a steady left/right/hazard.
+        if cfg.turn_signal_inputs:
+            from ..io.turn_signal import LightSatelliteTurnSignals
+            from ..io.ports import DEVICE_SATELLITE_DRL
+            left_in, right_in = cfg.turn_signal_inputs
+            self._turn_signals = LightSatelliteTurnSignals(left_in=left_in, right_in=right_in)
+            light_handlers.append(self._turn_signals.on_satellite)
+            logger.info("Turn signals on (satellite %d inputs: left IN%d, right IN%d)",
+                        DEVICE_SATELLITE_DRL, left_in, right_in)
+
+        if light_handlers:
+            from ..io.ports import DEVICE_SATELLITE_DRL
+
+            def _light_satellite(data: dict) -> list:
+                out: list = []
+                for handler in light_handlers:
+                    out.extend(handler(data) or [])
+                return out
+
+            twin.ingress.register_satellite_handler(DEVICE_SATELLITE_DRL, _light_satellite)
 
         # Route EnqueueSatelliteCommandAction (API/events) into the registry
         # (RS485 ids -> the rail queue exactly as before; BLE/Wi-Fi ids -> their
@@ -1759,6 +1790,10 @@ class BackendService:
     def _satellite_tick(self) -> None:
         """Advance the satellite registry (transports, auth, queues, scheduler,
         ~1 Hz supervisor) from the engine loop."""
+        ts = self._turn_signals
+        if ts is not None and self.twin is not None:
+            for action in ts.tick():
+                self.twin.store.dispatch(action)
         if self.satellite_registry is None:
             return
         self.satellite_registry.tick()

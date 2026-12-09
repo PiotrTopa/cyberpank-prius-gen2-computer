@@ -452,6 +452,17 @@ def _build_satellites() -> dict:
             out["drl_relay_ch"] = int(raw)
         else:
             logging.getLogger(__name__).error("Bad BACKEND_DRL_RELAY_CH=%r ignored", raw)
+    # Turn signals from the light satellite's inputs (io/turn_signal.py):
+    # BACKEND_TURN_SIGNAL_INPUTS="<left>,<right>" (1..4, default 2,4) or "off".
+    raw = (env("BACKEND_TURN_SIGNAL_INPUTS") or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        out["turn_signal_inputs"] = None
+    elif raw:
+        parts = [p.strip() for p in raw.split(",")]
+        if len(parts) == 2 and all(p in ("1", "2", "3", "4") for p in parts) and parts[0] != parts[1]:
+            out["turn_signal_inputs"] = (int(parts[0]), int(parts[1]))
+        else:
+            logging.getLogger(__name__).error("Bad BACKEND_TURN_SIGNAL_INPUTS=%r ignored", raw)
     return out
 
 

@@ -226,8 +226,8 @@ class VehicleState:
     back_door_open: Optional[bool] = None     # P: opener pulse + shared bit
 
     # Turn signals (io.turn_signal). NOT on BEAN or broadcast CAN on this car
-    # (2026-11-17): stays None until a lamp source (hard-wired tap, satellite,
-    # vision) reports. turn_signal = steady driver intent "left" / "right" /
+    # (2026-11-17): the source is the light satellite's lamp inputs (ACC on
+    # only); None while it does not report. turn_signal = steady driver intent "left" / "right" /
     # "hazard" / None (off or unknown; turn_signal_source None = unknown);
     # turn_lamp_left/right = the raw lamp level (blinks).
     turn_signal: Optional[str] = None
