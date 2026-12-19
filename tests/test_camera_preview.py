@@ -1435,3 +1435,46 @@ class TestUvcReader:
         self.io.frames = [JPEG]
         r.step(); r.step()
         assert r.status()[0] == PHASE_LIVE and len(self.io.opened) == 2
+
+
+class TestLanecam:
+    def test_parse(self):
+        cams = cp.parse_cameras("lane_l=lanecam,10.42.0.172,Lane left;bad=lanecam,;p=lanecam,cam.local:5001")
+        assert [(c.id, c.kind, c.usb_id, c.label) for c in cams] == [
+            ("lane_l", "lanecam", "10.42.0.172", "Lane left"), ("p", "lanecam", "cam.local:5001", "p")]
+
+    def test_io_reassembles_a_frame_from_a_fake_camera(self):
+        import socket, struct, threading
+        jpeg = b"\xff\xd8" + bytes(range(256)) * 12 + b"\xff\xd9"
+        cam = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cam.bind(("127.0.0.1", 0))
+        cam.settimeout(2.0)
+        hellos = []
+
+        def serve():
+            d, peer = cam.recvfrom(256)
+            hellos.append(d)
+            hdr = struct.Struct("<HBBIIHHIIQ")
+            chunks = [jpeg[i:i + 1400] for i in range(0, len(jpeg), 1400)]
+            cam.sendto(b"junk", peer)
+            cam.sendto(hdr.pack(0x434C, 1, 0, 6, 999, 0, 3, 0, 0, 0) + b"x", peer)   # a frame never finished
+            for i in reversed(range(len(chunks))):                                 # out of order
+                cam.sendto(hdr.pack(0x434C, 1, 0, 7, len(jpeg), i, len(chunks), 0, 0, 0) + chunks[i], peer)
+
+        t = threading.Thread(target=serve)
+        t.start()
+        io_ = cp.LanecamIO(div=4)
+        h = io_.open("127.0.0.1:%d" % cam.getsockname()[1])
+        try:
+            assert io_.grab(h, 2.0) == jpeg
+            assert io_.grab(h, 0.2) is None
+        finally:
+            io_.close(h)
+            t.join()
+            cam.close()
+        assert hellos[0].startswith(b"LCHELLO ") and hellos[0].endswith(b" div=4")
+
+    def test_service_builds_the_network_reader(self):
+        spec = cp.CameraSpec("lane", cp.KIND_LANECAM, "10.0.0.9", "Lane")
+        r = cp.LanecamReader(spec)
+        assert r.find_device() == ["10.0.0.9"] and isinstance(r.io, cp.LanecamIO)

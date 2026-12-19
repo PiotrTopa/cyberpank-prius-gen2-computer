@@ -5,7 +5,10 @@
 # Car computer ports and where they are reachable (docs/AUTH.md):
 #   8080       backend REST/WebSocket/dashboard (token/session auth on top)
 #   8090       chris-integrator consolidated API (lane L44; was roadsense's API; no auth
-#              of its own; browsers use /roadsense/ on 8080). Binds loopback on this car.
+#              of its own; browsers use /roadsense/ on 8080). Binds all interfaces since
+#              2026-12-19 (CHRIS_API_HOST=0.0.0.0 in /etc/chris/integrator.env); on the AP
+#              only poco2 (10.42.0.94) is accepted: its lane-camera analysis (lanecamd)
+#              posts `objects` to /v2/vehicle.
 #   8091       roadsense debug face of the camera (raw topics, /preview; loopback; never
 #              offered on the AP)
 #   8081/8082  ZeroMQ PUB/REP the MFD frontend uses (no auth: commands!)
@@ -50,6 +53,7 @@ table inet prius_guard {
 table inet filter {
 	chain input {
 		tcp dport { 8080, 8081, 8082 } accept comment "accept prius backend API + ZMQ (prius_guard limits interfaces)"
+		iifname "wlan*" ip saddr 10.42.0.94 ip daddr 10.42.0.1 tcp dport 8090 accept comment "accept chris-integrator API from poco2 (lane-camera objects)"
 		iifname "wlan*" udp dport 8787 accept comment "accept prius Wi-Fi satellite beacons"
 		iifname "wlan*" tcp dport 8788 accept comment "accept prius Wi-Fi satellite sessions"
 		iifname "wlan*" ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 udp dport 123 accept comment "accept NTP from prius AP clients (poco2; backend answers BACKEND_NTP_ALLOW only)"

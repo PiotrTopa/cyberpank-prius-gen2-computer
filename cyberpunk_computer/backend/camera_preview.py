@@ -99,6 +99,7 @@ import mmap
 import os
 import secrets
 import select
+import socket
 import struct
 import threading
 import time
@@ -156,14 +157,16 @@ class FrameUnavailable(Exception):
 
 KIND_DVR = "dvr"
 KIND_UVC = "uvc"
+KIND_LANECAM = "lanecam"     # ESP32-CAM lane camera on the network (UDP, lanecam firmware)
+LANECAM_PORT = 5000
 
 
 @dataclass
 class CameraSpec:
     """One camera the preview can show."""
     id: str                      # short name used in the API ("narrow")
-    kind: str = KIND_DVR         # dvr | uvc
-    usb_id: str = ""             # uvc: "vvvv:pppp" (hex, lower case)
+    kind: str = KIND_DVR         # dvr | uvc | lanecam
+    usb_id: str = ""             # uvc: "vvvv:pppp" (hex, lower case); lanecam: host or host:port
     label: str = ""
     width: int = 1920            # uvc: capture size of the direct reader (MJPEG)
     height: int = 1080
@@ -177,6 +180,7 @@ def parse_cameras(raw: str) -> List[CameraSpec]:
     """``id=kind,usb_id,label,WxH,serial`` entries separated by ``;`` (all
     but ``id=kind`` optional), e.g.
     ``narrow=uvc,2ab8:a101,Road narrow;wide=uvc,2ab8:c101,Wide;dvr=dvr``.
+    A lane camera on the network: ``lane_l=lanecam,10.42.0.172,Lane left``.
     Bad entries are skipped with a log line; an empty result means "default"."""
     out: List[CameraSpec] = []
     for item in (raw or "").split(";"):
@@ -187,8 +191,12 @@ def parse_cameras(raw: str) -> List[CameraSpec]:
         parts = [x.strip() for x in rest.split(",")]
         cid, kind = cid.strip(), (parts[0].lower() if parts and parts[0] else "")
         usb = parts[1].lower() if len(parts) > 1 else ""
-        ok = (cid.isidentifier() and len(cid) <= 24 and kind in (KIND_DVR, KIND_UVC)
+        ok = (cid.isidentifier() and len(cid) <= 24 and kind in (KIND_DVR, KIND_UVC, KIND_LANECAM)
               and not any(c.id == cid for c in out))
+        if ok and kind == KIND_LANECAM:
+            host, _, port = usb.partition(":")
+            ok = (bool(host) and len(host) <= 64 and all(c.isalnum() or c in ".-" for c in host)
+                  and (not port or (port.isdigit() and 0 < int(port) < 65536)))
         if ok and kind == KIND_UVC:
             v, _, d = usb.partition(":")
             ok = len(v) == 4 and len(d) == 4 and all(c in "0123456789abcdef" for c in v + d)
@@ -202,7 +210,7 @@ def parse_cameras(raw: str) -> List[CameraSpec]:
         if not ok:
             logger.warning("camera preview: bad camera entry %r skipped", item)
             continue
-        out.append(CameraSpec(cid, kind, usb if kind == KIND_UVC else "",
+        out.append(CameraSpec(cid, kind, usb if kind in (KIND_UVC, KIND_LANECAM) else "",
                               (parts[2] if len(parts) > 2 and parts[2] else cid), w, h,
                               parts[4] if len(parts) > 4 else ""))
     return out
@@ -1029,6 +1037,101 @@ class UvcReader(DvrReader):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# Lane camera on the network (lanecam firmware, UDP)
+# ═════════════════════════════════════════════════════════════════════════════
+
+_LC_HDR = struct.Struct("<HBBIIHHIIQ")
+_LC_MAGIC = 0x434C
+
+
+class LanecamIO:
+    """Subscriber side of the lanecam UDP transport (lanecam README): hellos
+    keep the stream coming, datagrams of one frame are put back together.
+    ``div`` asks for every n-th frame only, so a preview next to the analysis
+    host costs little air time."""
+
+    HELLO_S = 0.3
+
+    def __init__(self, div: int = 8) -> None:
+        self.div = max(1, int(div))
+
+    def open(self, path: str, width: int = 0, height: int = 0):
+        host, _, port = path.partition(":")
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((host, int(port) if port else LANECAM_PORT))
+        except OSError:
+            s.close()
+            raise
+        return {"sock": s, "hello": 0.0}
+
+    def _hello(self, h) -> None:
+        now = time.monotonic()
+        if now - h["hello"] >= self.HELLO_S:
+            h["hello"] = now
+            h["sock"].send(b"LCHELLO %d div=%d" % (time.monotonic_ns() // 1000, self.div))
+
+    def grab(self, h, timeout: float = 1.0) -> Optional[bytes]:
+        """The next complete frame, or None when none arrived in ``timeout``."""
+        s = h["sock"]
+        end = time.monotonic() + timeout
+        seq, parts = None, {}
+        while True:
+            try:
+                self._hello(h)
+            except OSError:      # e.g. the camera's address not reachable yet
+                pass
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            s.settimeout(min(left, self.HELLO_S))
+            try:
+                d = s.recv(2048)
+            except socket.timeout:
+                continue
+            except ConnectionRefusedError:   # ICMP from a camera that is booting
+                time.sleep(0.1)
+                continue
+            if len(d) < _LC_HDR.size:
+                continue
+            magic, _ver, _cam, fseq, flen, idx, cnt = _LC_HDR.unpack_from(d)[:7]
+            if magic != _LC_MAGIC or not cnt or flen > (4 << 20):
+                continue
+            if fseq != seq:
+                seq, parts = fseq, {}
+            parts[idx] = d[_LC_HDR.size:]
+            if len(parts) == cnt:
+                jpeg = b"".join(parts[i] for i in range(cnt))
+                if len(jpeg) == flen:
+                    return jpeg
+                seq, parts = None, {}
+
+    def close(self, h) -> None:
+        h["sock"].close()
+
+
+class LanecamReader(UvcReader):
+    """The reader thread for a lane camera on the network: nothing to
+    enumerate, the "device" is the camera's address."""
+
+    def __init__(self, spec: CameraSpec, capture_interval_s: float = 0.5,
+                 io_: Optional[object] = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time,
+                 retry_s: float = 1.0) -> None:
+        super().__init__(spec, capture_interval_s, lambda: [spec.usb_id],
+                         io_ if io_ is not None else LanecamIO(), clock, wall, retry_s)
+
+    def _name(self) -> str:
+        return "lane camera %s" % self.spec.usb_id
+
+    def step(self) -> float:
+        wait = super().step()
+        # Open: the camera paces the frames (div) and the hellos must keep going.
+        return 0.02 if self._fd is not None else wait
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # Downscaling
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -1118,6 +1221,8 @@ class CameraPreviewService:
         self._stop_now = False                      # explicit STOP while in grace
 
     def _make_reader(self, spec: CameraSpec):
+        if spec.kind == KIND_LANECAM:
+            return LanecamReader(spec, self.config.capture_interval_s, clock=self._clock, wall=self._wall)
         if spec.kind == KIND_UVC:
             return UvcReader(spec, self.config.capture_interval_s, clock=self._clock, wall=self._wall)
         return DvrReader(self.config.capture_interval_s, clock=self._clock, wall=self._wall)
