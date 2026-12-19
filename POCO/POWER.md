@@ -186,6 +186,17 @@ grace_left_s, session_left_s, ttl_s, max_session_s, grace_s, scaling}`; phases
 the reader keeps trying), and `grace` (no lease, camera kept on; `camera_phase` = what
 the camera path is doing, `grace_left_s` = how long relay 4 stays on).
 
+* **Cameras and quality (2026-12-19).** `BACKEND_CAMERA_PREVIEW_CAMERAS` lists the cameras
+  (`id=kind,usb id,label[,WxH[,serial]]` separated by `;`; kinds `dvr` = the Buildwin
+  dashcam, `uvc` = a standard USB camera read as MJPEG over V4L2, found by USB
+  vendor:product on any port; unset = the dashcam alone). The state carries `cameras`,
+  `camera` (the selected one, one selection for all viewers) and `max_width`;
+  `POST /api/v1/camera/preview/select {"camera": id}` switches (about 1 s).
+  `BACKEND_CAMERA_PREVIEW_STACK_CAMERA` names the camera the roadsense stack reads: its
+  picture comes from the stack while the stack runs (1280 px), any other camera is read
+  directly also then. `frame.jpg?w=` at `max_width` (1920) is the camera's own JPEG; the
+  dashboard offers Auto (640 px, shrinking on a slow link), High (1280 px, q 85) and Full.
+  Car phone: `narrow=uvc,2ab8:a101,…;wide=uvc,2ab8:c101,…`, stack camera `narrow`.
 * **Grace (`BACKEND_CAMERA_PREVIEW_GRACE_S`, default 180, 0 = off).** When the last
   lease ends softly (page hidden, `pagehide`/unload beacon, unmount, TTL expiry, the
   session cap) nothing is switched: the hold stays, relay 4 stays on and the reader

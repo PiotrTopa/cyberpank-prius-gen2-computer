@@ -153,6 +153,11 @@ BACKEND_MFD_SSH_USER=piotr
 # Unit list: BACKEND_ROADSENSE_UNITS (default: roadsense_power.DEFAULT_UNITS,
 # with chris-integrator.service, without the legacy roadsense-mapd.service).
 # BACKEND_ROADSENSE_MODE: auto (follow ACC) | on | off.
+# Camera source camerad-uvc (dual USB camera module) instead of the DVR dashcam: name its unit here and
+# list the cameras for the dashboard preview (POCO/POWER.md "Dashboard camera preview"):
+# BACKEND_ROADSENSE_UNITS=roadsense-camerad-uvc.service,roadsense-modeld.service,roadsense-envd.service,roadsense-api.service,roadsense-signd.service,chris-integrator.service
+# BACKEND_CAMERA_PREVIEW_CAMERAS="narrow=uvc,2ab8:a101,Road narrow;wide=uvc,2ab8:c101,Wide"
+# BACKEND_CAMERA_PREVIEW_STACK_CAMERA=narrow
 BACKEND_ROADSENSE_ENABLED=1
 BACKEND_ROADSENSE_API_PORT=8090
 BACKEND_ROADSENSE_GRACE_S=30

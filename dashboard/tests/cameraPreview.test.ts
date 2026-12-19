@@ -71,3 +71,24 @@ test('mm:ss', () => {
   assert.equal(fmtMmSs(65.4), '1:05');
   assert.equal(fmtMmSs(-3), '0:00');
 });
+
+test('quality presets map to the frame query', async () => {
+  const m = await import('../src/lib/cameraPreview.ts');
+  assert.deepEqual(m.frameQuery('auto', 480, 1920), { w: 480 });
+  assert.deepEqual(m.frameQuery('high', 320, 1920), { w: 1280, q: 85 });
+  assert.deepEqual(m.frameQuery('full', 320, 1920), { w: 1920 });
+  assert.equal(m.autoWidthFor(500), 640);
+  assert.equal(m.autoWidthFor(2000), 480);
+  assert.equal(m.autoWidthFor(4000), 320);
+});
+
+test('quality choice is remembered and defaults to auto', async () => {
+  const m = await import('../src/lib/cameraPreview.ts');
+  const s = memStore();
+  assert.equal(m.readQuality(s), 'auto');
+  m.writeQuality(s, 'full');
+  assert.equal(m.readQuality(s), 'full');
+  s.setItem(m.QUALITY_KEY, 'bogus');
+  assert.equal(m.readQuality(s), 'auto');
+  assert.equal(m.readQuality(null), 'auto');
+});

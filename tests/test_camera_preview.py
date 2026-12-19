@@ -391,7 +391,7 @@ class TestService:
         data, hdr = h.frame(width=320)
         assert data == b"\xff\xd8SCALED320\xff\xd9"
         assert hdr["X-Frame-Source"] == "direct" and hdr["X-Preview-Scaled"] == "1"
-        data, hdr = h.frame(width=1280)        # full size requested: original
+        data, hdr = h.frame(width=1920)        # full size requested: original
         assert data == JPEG and hdr["X-Preview-Scaled"] == "0"
         h.svc.tick(force=True)
         assert h.published[-1]["phase"] == PHASE_LIVE
@@ -456,7 +456,7 @@ class TestService:
         h.mh.api = {}
         h.step(True, dt=5)
         assert h.mh.state == STATE_RUNNING
-        data, hdr = h.frame(width=1280)
+        data, hdr = h.frame(width=1920)
         assert data == JPEG and hdr["X-Frame-Source"] == "stack"
         assert h.svc.phase()[0] == PHASE_LIVE
         # lease ends: stack untouched
@@ -985,7 +985,7 @@ class TestGrace:
         assert h.svc.status()["grace"] is False
         assert h.reader.starts == 1              # never restarted
         assert h.mh.camera.calls == relay_calls  # no relay toggling at all
-        data, _ = h.frame(width=1280)
+        data, _ = h.frame(width=1920)
         assert data == JPEG
 
     def test_grace_reported_before_the_next_tick(self):
@@ -1253,3 +1253,185 @@ class TestRestGrace:
         assert json.loads(body) == {"released": True, "stop": True, "leases": 0}
         h.step(False)
         assert h.mh.state == STATE_OFF and h.mh.camera.on is False
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Camera list, selection, UVC reader
+# ═════════════════════════════════════════════════════════════════════════════
+
+TWO = "narrow=uvc,2ab8:a101,Road narrow;wide=uvc,2ab8:C101,Wide,1280x720;dvr=dvr"
+
+
+class TestCameraList:
+    def test_parse(self):
+        cams = cp.parse_cameras(TWO)
+        assert [(c.id, c.kind, c.usb_id, c.label) for c in cams] == [
+            ("narrow", "uvc", "2ab8:a101", "Road narrow"), ("wide", "uvc", "2ab8:c101", "Wide"),
+            ("dvr", "dvr", "", "dvr")]
+        assert (cams[0].width, cams[0].height) == (1920, 1080)
+        assert (cams[1].width, cams[1].height) == (1280, 720)
+
+    def test_parse_skips_bad_entries(self):
+        assert cp.parse_cameras("") == []
+        cams = cp.parse_cameras("a=uvc,zz;b=uvc,1234:5678;b=dvr;c=tv;bad id=dvr;d=uvc,1:2,x,9x9")
+        assert [c.id for c in cams] == ["b"]
+
+    def test_from_env(self):
+        c = CameraPreviewConfig.from_env({"BACKEND_CAMERA_PREVIEW_CAMERAS": TWO,
+                                          "BACKEND_CAMERA_PREVIEW_STACK_CAMERA": "wide"})
+        assert [x.id for x in c.cameras] == ["narrow", "wide", "dvr"] and c.stack_camera_id() == "wide"
+        c = CameraPreviewConfig.from_env({"BACKEND_CAMERA_PREVIEW_CAMERAS": TWO,
+                                          "BACKEND_CAMERA_PREVIEW_STACK_CAMERA": "nope"})
+        assert c.stack_camera_id() == "narrow"
+        c = CameraPreviewConfig.from_env({})
+        assert [x.id for x in c.cameras] == ["dvr"] and c.stack_camera_id() == "dvr"
+
+    def test_find_uvc_nodes(self, tmp_path):
+        def usb(name, vid, pid, serial):
+            d = tmp_path / "devices" / name
+            (d / (name + ":1.0")).mkdir(parents=True)
+            (d / "idVendor").write_text(vid + "\n")
+            (d / "idProduct").write_text(pid + "\n")
+            (d / "serial").write_text(serial + "\n")
+            return d / (name + ":1.0")
+        v4l = tmp_path / "v4l"
+        v4l.mkdir()
+
+        def node(n, intf, index):
+            d = v4l / ("video%d" % n)
+            d.mkdir()
+            (d / "index").write_text("%d\n" % index)
+            (d / "device").symlink_to(intf)
+        a, b = usb("1-1.4.1", "2ab8", "a101", "S1"), usb("1-1.4.4", "2ab8", "c101", "S2")
+        node(14, a, 0), node(15, a, 1), node(2, b, 0), node(3, b, 1)
+        plat = tmp_path / "devices" / "platform"
+        plat.mkdir()
+        node(0, plat, 0)
+        f = lambda *a_: cp.find_uvc_nodes(*a_, sys_v4l=str(v4l))
+        assert f("2ab8:a101") == ["/dev/video14"]
+        assert f("2ab8:c101") == ["/dev/video2"]
+        assert f("2ab8:c101", "S2") == ["/dev/video2"] and f("2ab8:c101", "S1") == []
+        assert f("1902:3241") == []
+
+
+class CamHarness(SvcHarness):
+    def __init__(self, **kw):
+        kw.setdefault("cameras", cp.parse_cameras(TWO))
+        super().__init__(**kw)
+
+
+class TestCameraSelection:
+    def test_status_lists_cameras(self):
+        h = CamHarness()
+        st = h.svc.status()
+        assert st["camera"] == "narrow" and st["max_width"] == 1920
+        assert [(c["id"], c["stack"]) for c in st["cameras"]] == [
+            ("narrow", True), ("wide", False), ("dvr", False)]
+
+    def test_unknown_camera_refused(self):
+        h = CamHarness()
+        with pytest.raises(cp.PreviewRefused) as e:
+            h.svc.select("rear")
+        assert e.value.status == 404 and h.svc.selected == "narrow"
+
+    def test_other_camera_is_read_directly_while_the_stack_runs(self):
+        h = CamHarness(target_active=True, api={})
+        h.step(True)
+        h.step(True, dt=5)
+        assert h.mh.state == STATE_RUNNING
+        h.svc.lease()
+        h.step(True)
+        assert h.svc.source() == "stack" and not h.reader.running()
+        data, hdr = h.frame(width=1920)
+        assert hdr["X-Frame-Source"] == "stack" and hdr["X-Frame-Camera"] == "narrow"
+        verbs = list(h.mh.verbs())
+        assert h.svc.select("wide")["camera"] == "wide"
+        with pytest.raises(cp.FrameUnavailable):        # not the old camera's picture
+            h.frame()
+        h.step(True)
+        assert h.svc.source() == "direct" and h.reader.running()
+        h.reader.deliver(b"\xff\xd8WIDE\xff\xd9")
+        data, hdr = h.frame(width=1920)
+        assert data == b"\xff\xd8WIDE\xff\xd9" and hdr["X-Frame-Source"] == "direct"
+        assert h.mh.state == STATE_RUNNING and h.mh.verbs() == verbs    # stack untouched
+        h.svc.select("narrow")
+        h.step(True)
+        assert h.svc.source() == "stack" and not h.reader.running()
+
+    def test_stack_start_keeps_a_reader_on_another_camera(self):
+        h = CamHarness()
+        h.svc.select("wide")
+        h.svc.lease()
+        h.step(False)
+        assert h.mh.state == STATE_PREVIEW and h.reader.running()
+        stops = h.reader.stops
+        h.step(True, dt=5)
+        h.mh.api = {}
+        h.step(True, dt=5)
+        assert h.mh.state in (STATE_STARTING, STATE_RUNNING)
+        assert h.reader.running() and h.reader.stops == stops and h.svc.source() == "direct"
+
+    def test_lease_can_select(self):
+        h = CamHarness()
+        h.svc.select("wide")
+        assert h.svc.lease()["camera"] == "wide"
+
+
+class FakeUvcIO:
+    def __init__(self):
+        self.opened = []
+        self.open_error = None
+        self.frames = []
+        self.closed = 0
+
+    def open(self, path, w, h, fps=30):
+        if self.open_error:
+            raise self.open_error
+        self.opened.append((path, w, h))
+        return "H"
+
+    def grab(self, handle, timeout=1.0):
+        f = self.frames.pop(0) if self.frames else None
+        if isinstance(f, Exception):
+            raise f
+        return f
+
+    def close(self, handle):
+        self.closed += 1
+
+
+class TestUvcReader:
+    def mk(self, nodes):
+        self.clock = Clock()
+        self.io = FakeUvcIO()
+        self.nodes = nodes
+        return cp.UvcReader(cp.CameraSpec("wide", "uvc", "2ab8:c101", "Wide"), 0.5,
+                            find_device=lambda: self.nodes, io_=self.io, clock=self.clock)
+
+    def test_waits_for_the_camera_then_goes_live(self):
+        r = self.mk([])
+        assert r.step() == r.retry_s
+        assert r.status()[0] == PHASE_ENUMERATING and "2ab8:c101" in r.status()[1]
+        self.nodes = ["/dev/video16"]
+        self.io.frames = [None, JPEG + b"junk"]
+        assert r.step() == 0.05 and r.status()[0] == cp.PHASE_WAITING
+        assert self.io.opened == [("/dev/video16", 1920, 1080)]
+        assert r.step() == 0.5
+        f = r.latest()
+        assert r.status()[0] == PHASE_LIVE and f.jpeg == JPEG and f.camera == "wide" and f.seq == 1
+
+    def test_busy_camera_is_reported(self):
+        r = self.mk(["/dev/video14"])
+        self.io.open_error = OSError(errno.EBUSY, "busy")
+        r.step()
+        assert r.status()[0] == PHASE_ENUMERATING and "roadsense holds it" in r.status()[1]
+
+    def test_unplug_reopens(self):
+        r = self.mk(["/dev/video16"])
+        self.io.frames = [JPEG, OSError(errno.ENODEV, "gone")]
+        r.step()
+        assert r.step() == r.retry_s
+        assert self.io.closed == 1 and r.status()[0] == PHASE_ENUMERATING
+        self.io.frames = [JPEG]
+        r.step(); r.step()
+        assert r.status()[0] == PHASE_LIVE and len(self.io.opened) == 2

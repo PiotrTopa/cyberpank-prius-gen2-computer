@@ -88,3 +88,44 @@ export function fmtMmSs(s: number): string {
   const v = Math.max(0, Math.round(s));
   return `${Math.floor(v / 60)}:${String(v % 60).padStart(2, '0')}`;
 }
+
+/** Picture quality of the preview. `auto`: small and shrinking on a slow link
+ *  (the LTE default); `high`: 1280 px, lighter compression, never shrunk;
+ *  `full`: the camera's own JPEG, not rescaled. */
+export type PreviewQuality = 'auto' | 'high' | 'full';
+export const QUALITY_KEY = 'prius.cameraPreview.quality';
+export const QUALITIES: { id: PreviewQuality; label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'high', label: 'High' },
+  { id: 'full', label: 'Full' },
+];
+
+export function readQuality(store: StorageLike | null | undefined): PreviewQuality {
+  try {
+    const v = store?.getItem(QUALITY_KEY);
+    return v === 'high' || v === 'full' ? v : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function writeQuality(store: StorageLike | null | undefined, q: PreviewQuality): void {
+  try {
+    store?.setItem(QUALITY_KEY, q);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Query of frame.jpg for a quality. `autoWidth` is the adaptive width of
+ *  `auto`; `maxWidth` the server's "do not rescale" width. */
+export function frameQuery(q: PreviewQuality, autoWidth: number, maxWidth: number): { w: number; q?: number } {
+  if (q === 'full') return { w: maxWidth };
+  if (q === 'high') return { w: Math.min(1280, maxWidth), q: 85 };
+  return { w: autoWidth };
+}
+
+/** Next adaptive width of `auto` from how long the last frame took (ms). */
+export function autoWidthFor(totalMs: number): number {
+  return totalMs > 3000 ? 320 : totalMs > 1500 ? 480 : 640;
+}

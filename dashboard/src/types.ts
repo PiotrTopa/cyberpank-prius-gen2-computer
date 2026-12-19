@@ -245,6 +245,21 @@ export interface CameraPreview {
   ttl_s?: number;
   max_session_s?: number;
   scaling?: boolean;
+  /** id of the camera every viewer sees (POST camera/preview/select) */
+  camera?: string;
+  cameras?: PreviewCamera[];
+  /** frame.jpg?w= at this width is the camera's own JPEG, never rescaled */
+  max_width?: number;
+}
+
+/** One camera the preview can show (roadsense.camera_preview.cameras). */
+export interface PreviewCamera {
+  id: string;
+  label: string;
+  /** dvr | uvc */
+  kind?: string;
+  /** the camera the roadsense stack reads (its picture is 1280 wide while the stack runs) */
+  stack?: boolean;
 }
 
 /** One phone's statistics record (backend.host_stats). */

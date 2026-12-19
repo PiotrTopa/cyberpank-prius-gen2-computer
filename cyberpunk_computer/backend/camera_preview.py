@@ -67,6 +67,22 @@ then one small resize and re-encode). Pillow is ``py3-pillow`` in
 POCO/packages.txt; without it frames are served full size
 (``X-Preview-Scaled: 0``).
 
+Cameras (2026-12): the preview knows a list of cameras
+(``BACKEND_CAMERA_PREVIEW_CAMERAS``, :func:`parse_cameras`) and shows one of
+them, the *selected* one (``POST .../select``, or ``camera`` in a lease
+request; one selection for all viewers). Two kinds:
+
+* ``dvr``: the Buildwin dashcam above (:class:`DvrReader`).
+* ``uvc``: a standard USB camera, found by USB vendor:product (and serial) on
+  any port, read with V4L2 as MJPEG (:class:`UvcReader`): the camera's own
+  JPEG, at the camera's full resolution (1920x1080 by default).
+
+One camera is the stack's (``BACKEND_CAMERA_PREVIEW_STACK_CAMERA``, default the
+first): while the stack runs its picture is the stack's frame, as before. Any
+other camera is read directly also while the stack runs (the hub is on, the
+stack does not hold that device). ``frame.jpg?w=`` at or above the frame's own
+width serves the camera's JPEG untouched (the "full" quality).
+
 Thread model: the API (asyncio thread) only touches the lease table and the
 frame caches under a lock; :meth:`CameraPreviewService.tick` (engine thread)
 applies leases to the manager, runs the reader and publishes the status.
@@ -75,15 +91,18 @@ applies leases to the manager, runs the reader and publishes the status.
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import io
 import logging
 import mmap
 import os
 import secrets
+import select
+import struct
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 logger = logging.getLogger(__name__)
@@ -135,6 +154,60 @@ class FrameUnavailable(Exception):
         self.status = status
 
 
+KIND_DVR = "dvr"
+KIND_UVC = "uvc"
+
+
+@dataclass
+class CameraSpec:
+    """One camera the preview can show."""
+    id: str                      # short name used in the API ("narrow")
+    kind: str = KIND_DVR         # dvr | uvc
+    usb_id: str = ""             # uvc: "vvvv:pppp" (hex, lower case)
+    label: str = ""
+    width: int = 1920            # uvc: capture size of the direct reader (MJPEG)
+    height: int = 1080
+    serial: str = ""             # uvc: USB serial string ("" = any)
+
+
+DEFAULT_CAMERAS = (CameraSpec("dvr", KIND_DVR, "", "Dashcam"),)
+
+
+def parse_cameras(raw: str) -> List[CameraSpec]:
+    """``id=kind,usb_id,label,WxH,serial`` entries separated by ``;`` (all
+    but ``id=kind`` optional), e.g.
+    ``narrow=uvc,2ab8:a101,Road narrow;wide=uvc,2ab8:c101,Wide;dvr=dvr``.
+    Bad entries are skipped with a log line; an empty result means "default"."""
+    out: List[CameraSpec] = []
+    for item in (raw or "").split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        cid, _, rest = item.partition("=")
+        parts = [x.strip() for x in rest.split(",")]
+        cid, kind = cid.strip(), (parts[0].lower() if parts and parts[0] else "")
+        usb = parts[1].lower() if len(parts) > 1 else ""
+        ok = (cid.isidentifier() and len(cid) <= 24 and kind in (KIND_DVR, KIND_UVC)
+              and not any(c.id == cid for c in out))
+        if ok and kind == KIND_UVC:
+            v, _, d = usb.partition(":")
+            ok = len(v) == 4 and len(d) == 4 and all(c in "0123456789abcdef" for c in v + d)
+        w, h = 1920, 1080
+        if ok and len(parts) > 3 and parts[3]:
+            try:
+                w, h = (int(x) for x in parts[3].lower().split("x"))
+                ok = 160 <= w <= 4096 and 120 <= h <= 4096
+            except ValueError:
+                ok = False
+        if not ok:
+            logger.warning("camera preview: bad camera entry %r skipped", item)
+            continue
+        out.append(CameraSpec(cid, kind, usb if kind == KIND_UVC else "",
+                              (parts[2] if len(parts) > 2 and parts[2] else cid), w, h,
+                              parts[4] if len(parts) > 4 else ""))
+    return out
+
+
 @dataclass
 class CameraPreviewConfig:
     """Knobs (``BACKEND_CAMERA_PREVIEW_*`` env vars, see :meth:`from_env`)."""
@@ -151,7 +224,18 @@ class CameraPreviewConfig:
     default_width: int = 640
     default_quality: int = 70
     min_width: int = 160
-    max_width: int = 1280
+    max_width: int = 1920            # at or above the frame's width: the camera's own JPEG
+    cameras: List[CameraSpec] = field(default_factory=lambda: list(DEFAULT_CAMERAS))
+    stack_camera: str = ""           # id of the camera the roadsense stack reads ("" = the first)
+
+    def camera(self, camera_id: str) -> Optional[CameraSpec]:
+        for c in self.cameras:
+            if c.id == camera_id:
+                return c
+        return None
+
+    def stack_camera_id(self) -> str:
+        return self.stack_camera if self.camera(self.stack_camera) else self.cameras[0].id
 
     @classmethod
     def from_env(cls, env=os.environ) -> "CameraPreviewConfig":
@@ -167,6 +251,13 @@ class CameraPreviewConfig:
         c.max_session_s = max(30.0, f("BACKEND_CAMERA_PREVIEW_MAX_SESSION_S", c.max_session_s))
         c.grace_s = max(0.0, f("BACKEND_CAMERA_PREVIEW_GRACE_S", c.grace_s))
         c.capture_interval_s = max(0.1, f("BACKEND_CAMERA_PREVIEW_CAPTURE_S", c.capture_interval_s))
+        cams = parse_cameras(env.get("BACKEND_CAMERA_PREVIEW_CAMERAS", ""))
+        if cams:
+            c.cameras = cams
+        c.stack_camera = (env.get("BACKEND_CAMERA_PREVIEW_STACK_CAMERA", "") or "").strip()
+        if c.stack_camera and c.camera(c.stack_camera) is None:
+            logger.warning("camera preview: BACKEND_CAMERA_PREVIEW_STACK_CAMERA=%r is not a "
+                           "configured camera; using %r", c.stack_camera, c.cameras[0].id)
         return c
 
 
@@ -464,6 +555,7 @@ class Frame:
     t_wall: float
     etag: str
     source: str
+    camera: str = ""
 
 
 def make_etag(data: bytes) -> str:
@@ -716,6 +808,227 @@ class DvrReader:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# Direct reader (standard USB camera, UVC / MJPEG over V4L2)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def find_uvc_nodes(usb_id: str, serial: str = "",
+                   sys_v4l: str = "/sys/class/video4linux") -> List[str]:
+    """Capture nodes (video4linux ``index`` 0) of every USB camera with this
+    vendor:product (and serial, if given), in number order. The same rule as
+    roadsense ``camerad-uvc``: identity, never the port or the video number."""
+    try:
+        names = [n for n in os.listdir(sys_v4l) if n.startswith("video") and n[5:].isdigit()]
+    except OSError:
+        return []
+    want = tuple(int(x, 16) for x in usb_id.split(":")) if usb_id else None
+    out = []
+    for name in sorted(names, key=lambda n: int(n[5:])):
+        base = os.path.join(sys_v4l, name)
+        try:
+            with open(os.path.join(base, "index")) as f:
+                if f.read().strip() != "0":
+                    continue
+        except OSError:
+            continue
+        p = os.path.realpath(os.path.join(base, "device"))
+        while len(p) > 1 and not os.path.exists(os.path.join(p, "idVendor")):
+            p = os.path.dirname(p)
+        if _usb_id_of(p) is None or (want is not None and _usb_id_of(p) != want):
+            continue
+        if serial:
+            try:
+                with open(os.path.join(p, "serial")) as f:
+                    if f.read().strip() != serial:
+                        continue
+            except OSError:
+                continue
+        out.append("/dev/" + name)
+    return out
+
+
+def _ioc(direction: int, nr: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (ord("V") << 8) | nr
+
+
+# struct sizes of the 64-bit kernel ABI (aarch64, x86-64)
+_V4L2_FORMAT, _V4L2_PARM, _V4L2_REQBUFS, _V4L2_BUFFER = 208, 204, 20, 88
+VIDIOC_S_FMT = _ioc(3, 5, _V4L2_FORMAT)
+VIDIOC_REQBUFS = _ioc(3, 8, _V4L2_REQBUFS)
+VIDIOC_QUERYBUF = _ioc(3, 9, _V4L2_BUFFER)
+VIDIOC_QBUF = _ioc(3, 15, _V4L2_BUFFER)
+VIDIOC_DQBUF = _ioc(3, 17, _V4L2_BUFFER)
+VIDIOC_STREAMON = _ioc(1, 18, 4)
+VIDIOC_STREAMOFF = _ioc(1, 19, 4)
+VIDIOC_S_PARM = _ioc(3, 22, _V4L2_PARM)
+_CAPTURE, _MMAP, _FIELD_NONE, _BUF_ERROR = 1, 1, 1, 0x40
+_MJPG = int.from_bytes(b"MJPG", "little")
+
+
+class UvcIO:
+    """V4L2 MJPEG capture with mmap buffers. One handle = one open camera."""
+
+    N_BUFFERS = 2
+
+    def open(self, path: str, width: int, height: int, fps: int = 30):
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        maps: List[mmap.mmap] = []
+        try:
+            fmt = bytearray(_V4L2_FORMAT)
+            struct.pack_into("<I4xIIII", fmt, 0, _CAPTURE, width, height, _MJPG, _FIELD_NONE)
+            fcntl.ioctl(fd, VIDIOC_S_FMT, fmt)
+            w, h, pix = struct.unpack_from("<III", fmt, 8)
+            if pix != _MJPG:
+                raise OSError(errno.EINVAL, "camera has no MJPEG mode")
+            parm = bytearray(_V4L2_PARM)
+            struct.pack_into("<IIIII", parm, 0, _CAPTURE, 0, 0, 1, fps)
+            try:
+                fcntl.ioctl(fd, VIDIOC_S_PARM, parm)
+            except OSError:
+                pass                      # the camera keeps its own rate
+            req = bytearray(_V4L2_REQBUFS)
+            struct.pack_into("<III", req, 0, self.N_BUFFERS, _CAPTURE, _MMAP)
+            fcntl.ioctl(fd, VIDIOC_REQBUFS, req)
+            count = struct.unpack_from("<I", req, 0)[0]
+            if count < 1:
+                raise OSError(errno.ENOMEM, "no capture buffers")
+            for i in range(count):
+                b = bytearray(_V4L2_BUFFER)
+                struct.pack_into("<II", b, 0, i, _CAPTURE)
+                struct.pack_into("<I", b, 60, _MMAP)
+                fcntl.ioctl(fd, VIDIOC_QUERYBUF, b)
+                offset, length = struct.unpack_from("<I", b, 64)[0], struct.unpack_from("<I", b, 72)[0]
+                maps.append(mmap.mmap(fd, length, mmap.MAP_SHARED, mmap.PROT_READ, offset=offset))
+                fcntl.ioctl(fd, VIDIOC_QBUF, b)
+            fcntl.ioctl(fd, VIDIOC_STREAMON, struct.pack("<i", _CAPTURE))
+        except BaseException:
+            for m in maps:
+                m.close()
+            os.close(fd)
+            raise
+        return {"fd": fd, "maps": maps, "size": (w, h)}
+
+    @staticmethod
+    def _dequeue(h) -> Optional[bytearray]:
+        b = bytearray(_V4L2_BUFFER)
+        struct.pack_into("<II", b, 0, 0, _CAPTURE)
+        struct.pack_into("<I", b, 60, _MMAP)
+        try:
+            fcntl.ioctl(h["fd"], VIDIOC_DQBUF, b)
+        except BlockingIOError:
+            return None
+        return b
+
+    def grab(self, h, timeout: float = 1.0) -> Optional[bytes]:
+        """The next frame that starts from now on (what is already queued is
+        old: dropped first), or None within ``timeout``. OSError: camera gone."""
+        while True:                                   # drop the waiting (old) frames
+            b = self._dequeue(h)
+            if b is None:
+                break
+            fcntl.ioctl(h["fd"], VIDIOC_QBUF, b)
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            r, _, x = select.select([h["fd"]], [], [h["fd"]], left)
+            if not r and not x:
+                return None
+            b = self._dequeue(h)
+            if b is None:
+                if x:
+                    raise OSError(errno.ENODEV, "camera gone")
+                continue
+            index, _type, used, flags = struct.unpack_from("<IIII", b, 0)
+            data = bytes(h["maps"][index][:used]) if index < len(h["maps"]) else b""
+            fcntl.ioctl(h["fd"], VIDIOC_QBUF, b)
+            if not (flags & _BUF_ERROR) and used > 1024 and data[:2] == b"\xff\xd8":
+                return data
+
+    def close(self, h) -> None:
+        try:
+            fcntl.ioctl(h["fd"], VIDIOC_STREAMOFF, struct.pack("<i", _CAPTURE))
+        except OSError:
+            pass
+        for m in h["maps"]:
+            try:
+                m.close()
+            except (OSError, ValueError):
+                pass
+        os.close(h["fd"])
+
+
+class UvcReader(DvrReader):
+    """:class:`DvrReader`'s thread, phases and interface for a UVC camera.
+    The camera streams at its own rate; one fresh frame is taken per
+    ``capture_interval_s`` and the rest is dropped undecoded."""
+
+    def __init__(self, spec: CameraSpec, capture_interval_s: float = 0.5,
+                 find_device: Optional[Callable[[], Sequence[str]]] = None,
+                 io_: Optional[object] = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time,
+                 retry_s: float = 1.0) -> None:
+        super().__init__(capture_interval_s,
+                         find_device or (lambda: find_uvc_nodes(spec.usb_id, spec.serial)),
+                         io_ if io_ is not None else UvcIO(), clock, wall, retry_s)
+        self.spec = spec
+        self.camera_id = spec.id
+        self._seq = 0
+
+    def _name(self) -> str:
+        return "USB camera %s" % (self.spec.usb_id or self.spec.id)
+
+    def _open(self) -> bool:
+        self.attempts += 1
+        paths = self._candidates()
+        why = "no %s yet" % self._name()
+        for path in paths:
+            try:
+                self._fd = self.io.open(path, self.spec.width, self.spec.height)
+            except OSError as exc:
+                why = ("%s busy (roadsense holds it)" % path if exc.errno == errno.EBUSY
+                       else "open %s: %s" % (path, exc.strerror or exc))
+                continue
+            self._path = path
+            if self.attempts > 1:
+                logger.info("camera preview: camera back on %s after %d attempt(s)", path, self.attempts)
+            self.attempts = 0
+            self._last_new = self._clock()
+            self.reopens += 1
+            self._set_phase(PHASE_WAITING, "camera open (%s), waiting for the first frame" % path)
+            return True
+        now = self._clock()
+        if now - self._attempt_log_t >= self.ATTEMPT_LOG_S:
+            self._attempt_log_t = now
+            logger.info("camera preview: open attempt %d: %s", self.attempts, why)
+        self._set_phase(PHASE_ENUMERATING, why)
+        return False
+
+    def step(self) -> float:
+        if self._fd is None and not self._open():
+            return self.retry_s
+        try:
+            jpeg = self.io.grab(self._fd, 1.0)
+        except OSError as exc:
+            self._io_failed("frame read", exc)
+            return self.retry_s
+        now = self._clock()
+        jpeg = terminate_jpeg(jpeg) if jpeg else None
+        if jpeg is None:
+            self._stale_check(now)
+            return 0.05
+        self._seq += 1
+        self._last_new = now
+        frame = Frame(jpeg, self._seq, now, self._wall(), make_etag(jpeg), SOURCE_DIRECT, self.spec.id)
+        with self._lock:
+            self._frame = frame
+            self.frames += 1
+            self._set_phase_locked(PHASE_LIVE, "")
+        return self.capture_interval_s
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # Downscaling
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -764,7 +1077,8 @@ class CameraPreviewService:
                  scaler: Optional[Scaler] = None,
                  use_pillow: bool = True,
                  clock: Callable[[], float] = time.monotonic,
-                 wall: Callable[[], float] = time.time) -> None:
+                 wall: Callable[[], float] = time.time,
+                 reader_factory: Optional[Callable[[CameraSpec], object]] = None) -> None:
         self.config = config
         self.power = power
         self._undervoltage = undervoltage
@@ -772,7 +1086,17 @@ class CameraPreviewService:
         self._clock = clock
         self._wall = wall
         self.leases = LeaseTable(config.ttl_s, config.max_session_s, config.max_leases, clock)
-        self.reader = reader or DvrReader(config.capture_interval_s, clock=clock, wall=wall)
+        # One reader at a time, for the selected camera. ``reader`` (tests): that
+        # object serves every camera.
+        if reader is not None:
+            self._reader_factory = lambda spec: reader
+        elif reader_factory is not None:
+            self._reader_factory = reader_factory
+        else:
+            self._reader_factory = self._make_reader
+        self._selected = config.stack_camera_id()
+        self._reader_camera = self._selected
+        self.reader = self._reader_factory(config.camera(self._selected))
         self._stack_fetch = stack_fetch
         self.scaler = scaler if scaler is not None else (make_pillow_scaler() if use_pillow else None)
         self._lock = threading.Lock()
@@ -793,7 +1117,36 @@ class CameraPreviewService:
         self._grace_reason: Optional[str] = None
         self._stop_now = False                      # explicit STOP while in grace
 
+    def _make_reader(self, spec: CameraSpec):
+        if spec.kind == KIND_UVC:
+            return UvcReader(spec, self.config.capture_interval_s, clock=self._clock, wall=self._wall)
+        return DvrReader(self.config.capture_interval_s, clock=self._clock, wall=self._wall)
+
     # ── API side (asyncio thread) ─────────────────────────────────────────
+
+    def select(self, camera_id: str) -> dict:
+        """Choose the camera every viewer sees. The reader is switched by the
+        next engine tick. Raises :class:`PreviewRefused` (404) for an unknown id."""
+        if self.config.camera(camera_id) is None:
+            raise PreviewRefused("unknown_camera", 404, "no camera %r (have: %s)" % (
+                camera_id, ", ".join(c.id for c in self.config.cameras)))
+        with self._lock:
+            changed = camera_id != self._selected
+            self._selected = camera_id
+        if changed:
+            logger.info("camera preview: camera %s selected", camera_id)
+        out = self.status_brief()
+        out["camera"] = camera_id
+        return out
+
+    @property
+    def selected(self) -> str:
+        return self._selected
+
+    def cameras(self) -> List[dict]:
+        stack = self.config.stack_camera_id()
+        return [{"id": c.id, "label": c.label or c.id, "kind": c.kind, "stack": c.id == stack}
+                for c in self.config.cameras]
 
     def lease(self, lease_id: Optional[str] = None, resume: bool = False) -> dict:
         """Start or renew a lease. Raises :class:`PreviewRefused`.
@@ -859,7 +1212,8 @@ class CameraPreviewService:
     def source(self) -> Optional[str]:
         st = self.power.stack_state()
         if st in STACK_STATES:
-            return SOURCE_STACK
+            # The stack holds its own camera only: any other one is read directly.
+            return SOURCE_STACK if self._selected == self.config.stack_camera_id() else SOURCE_DIRECT
         if st == PREVIEW_STATE:
             return SOURCE_DIRECT
         return None
@@ -889,8 +1243,9 @@ class CameraPreviewService:
     def camera_phase(self) -> Tuple[str, str]:
         """Phase of the camera path itself (leases aside)."""
         st = self.power.stack_state()
+        src = self.source()
         now = self._clock()
-        if st in STACK_STATES:
+        if src == SOURCE_STACK:
             if st in ("camera_on", "starting"):
                 return PHASE_WAITING, "roadsense starting"
             with self._lock:
@@ -898,8 +1253,8 @@ class CameraPreviewService:
             if fr is not None and now - fr.t_mono <= self.config.stale_s:
                 return PHASE_LIVE, ""
             return PHASE_WAITING, err or "waiting for the roadsense frame"
-        if st == PREVIEW_STATE:
-            if not self.reader.running():
+        if src == SOURCE_DIRECT:
+            if not self.reader.running() or self._reader_camera != self._selected:
                 return PHASE_POWERING, "camera hub on, starting the reader"
             phase, reason, since = self.reader.status()
             if phase == PHASE_ENUMERATING and now - since > self.config.enumerate_timeout_s:
@@ -918,7 +1273,7 @@ class CameraPreviewService:
     def status_brief(self) -> dict:
         phase, reason = self.phase()
         return {"phase": phase, "reason": reason, "source": self.source(),
-                "leases": self.leases.count()}
+                "leases": self.leases.count(), "camera": self._selected}
 
     async def _fetch_stack_frame(self) -> Optional[Frame]:
         import asyncio
@@ -950,7 +1305,8 @@ class CameraPreviewService:
                     self._stack_error = "roadsense frame not updating"
                     return fr
                 self._stack_seq += 1
-                fr = Frame(data, self._stack_seq, self._clock(), self._wall(), etag, SOURCE_STACK)
+                fr = Frame(data, self._stack_seq, self._clock(), self._wall(), etag, SOURCE_STACK,
+                           self.config.stack_camera_id())
                 self._stack_frame = fr
                 self._stack_error = None
             return fr
@@ -964,7 +1320,7 @@ class CameraPreviewService:
         fr: Optional[Frame] = None
         if src == SOURCE_STACK:
             fr = await self._fetch_stack_frame()
-        elif src == SOURCE_DIRECT:
+        elif src == SOURCE_DIRECT and self._reader_camera == self._selected:
             fr = self.reader.latest()
         now = self._clock()
         if fr is None or now - fr.t_mono > self.config.stale_s:
@@ -982,6 +1338,7 @@ class CameraPreviewService:
             "X-Frame-Time": "%.3f" % fr.t_wall,
             "X-Frame-Seq": str(fr.seq),
             "X-Frame-Source": fr.source,
+            "X-Frame-Camera": fr.camera or self._selected,
             "X-Preview-Phase": PHASE_LIVE,
             "X-Preview-Scaled": "1" if scaled else "0",
         }
@@ -989,7 +1346,7 @@ class CameraPreviewService:
 
     async def _scaled_jpeg(self, fr: Frame, width: int, quality: int) -> Tuple[bytes, bool]:
         if self.scaler is None or width >= self.config.max_width:
-            return fr.jpeg, False
+            return fr.jpeg, False       # "full": the camera's own JPEG
         key = (fr.etag, width, quality)
         with self._lock:
             hit = self._scaled.get(key)
@@ -1012,8 +1369,11 @@ class CameraPreviewService:
     # ── engine side ───────────────────────────────────────────────────────
 
     def release_device(self) -> None:
-        """roadsense manager hook: the stack is about to start; let go of the
-        camera's block device (``camerad-dvr`` opens it ``O_EXCL``)."""
+        """roadsense manager hook: the stack is about to start; let go of its
+        camera (``camerad-dvr`` opens the disk ``O_EXCL``, a V4L2 camera streams
+        to one reader only). A reader on another camera keeps running."""
+        if self._reader_camera != self.config.stack_camera_id():
+            return
         if self.reader.running():
             logger.info("camera preview: releasing the camera device for roadsense")
         self.reader.stop()
@@ -1092,7 +1452,14 @@ class CameraPreviewService:
                     if self._end_reason is None:
                         self._end_reason = "stopped" if (stop_now or
                                                          self.leases.last_end == "stop") else "ended"
-        want_reader = want_hold and self.power.stack_state() == PREVIEW_STATE
+        want_reader = want_hold and self.source() == SOURCE_DIRECT
+        if self._reader_camera != self._selected:      # camera switched: another reader
+            if self.reader.running():
+                self.reader.stop()
+            self._reader_camera = self._selected
+            self.reader = self._reader_factory(self.config.camera(self._selected))
+            with self._lock:
+                self._scaled = {}
         if want_reader and not self.reader.running():
             self.reader.start()
         elif not want_reader and self.reader.running():
@@ -1126,6 +1493,9 @@ class CameraPreviewService:
             "max_session_s": self.config.max_session_s,
             "grace_s": self.config.grace_s,
             "scaling": self.scaler is not None,
+            "camera": self._selected,
+            "cameras": self.cameras(),
+            "max_width": self.config.max_width,
         }
 
     def _emit(self) -> None:
@@ -1201,8 +1571,11 @@ def wire_camera_preview(service, twin, env=os.environ) -> Optional[CameraPreview
                                stack_fetch=stack_fetch)
     if manager is not None:
         manager.preview_release = svc.release_device
-    logger.info("camera preview wired (power via %s, ttl %.0fs, max %.0fs, downscale %s)",
+    logger.info("camera preview wired (power via %s, ttl %.0fs, max %.0fs, downscale %s, cameras %s, "
+                "stack camera %s)",
                 "roadsense manager" if manager is not None else "relay ch4",
                 cfg.ttl_s, cfg.max_session_s,
-                "Pillow" if svc.scaler is not None else "unavailable (full-size frames)")
+                "Pillow" if svc.scaler is not None else "unavailable (full-size frames)",
+                ",".join("%s(%s)" % (c.id, c.usb_id or c.kind) for c in cfg.cameras),
+                cfg.stack_camera_id())
     return svc

@@ -2,8 +2,12 @@
 REST front of the on-demand camera preview (backend.camera_preview):
 
     GET    /api/v1/camera/preview  (or .../preview/)  status (phase, source, leases, grace)
-    POST   /api/v1/camera/preview/lease               {"lease_id"?: str, "resume"?: bool}
-                                                      -> start / renew / resume
+    POST   /api/v1/camera/preview/lease               {"lease_id"?: str, "resume"?: bool,
+                                                       "camera"?: id} -> start / renew / resume
+                                                      (``camera`` also selects, see below)
+    POST   /api/v1/camera/preview/select              {"camera": id}: the camera every viewer
+                                                      sees (ids: ``cameras`` of the status;
+                                                      404 ``unknown_camera``)
     DELETE /api/v1/camera/preview/lease/{lease_id}[?stop=1]
                                                       release; soft (grace keeps the
                                                       camera) unless stop=1 (user STOP:
@@ -12,7 +16,10 @@ REST front of the on-demand camera preview (backend.camera_preview):
                                                       same as DELETE, for
                                                       navigator.sendBeacon (POST only)
     GET    /api/v1/camera/preview/frame.jpg?w=640&q=70[&lease=<id>]
-                                                      latest frame (JPEG)
+                                                      latest frame (JPEG); ``w`` at or above
+                                                      the frame's own width (``max_width`` of
+                                                      the status always is) = the camera's
+                                                      JPEG untouched
 
 Lease answers: ``{lease_id, ttl_s, expires_in_s, max_session_s,
 session_left_s, phase, reason, source, leases, resumed}``. Refusals carry
@@ -22,7 +29,7 @@ session_left_s, phase, reason, source, leases, resumed}``. Refusals carry
 
 Frame answers: 200 ``image/jpeg`` with ``ETag``, ``X-Frame-Age`` (s),
 ``X-Frame-Time`` (wall clock), ``X-Frame-Seq``, ``X-Frame-Source``
-(stack|direct), ``X-Preview-Scaled``; 304 on a matching ``If-None-Match``;
+(stack|direct), ``X-Frame-Camera`` (camera id), ``X-Preview-Scaled``; 304 on a matching ``If-None-Match``;
 409 without an active lease; 503 + ``Retry-After`` and
 ``{"detail": {"phase", "reason"}}`` while the camera is coming up.
 """
@@ -49,6 +56,13 @@ def _valid_id(lease_id: Optional[str]) -> Optional[str]:
     return lease_id
 
 
+def _valid_camera(camera: Any) -> str:
+    if not isinstance(camera, str) or not camera or len(camera) > 24 or not camera.isidentifier():
+        raise HTTPException(status_code=400, detail={"reason": "bad_camera",
+                                                     "message": "camera must be a camera id"})
+    return camera
+
+
 def register(app, service, prefix: str, require_auth) -> None:
     """Mount the preview routes (``prefix`` = ``/api/v1/camera/preview``)."""
     cfg = service.config
@@ -71,8 +85,20 @@ def register(app, service, prefix: str, require_auth) -> None:
         if not isinstance(resume, bool):
             raise HTTPException(status_code=400, detail={"reason": "bad_body",
                                                          "message": "resume must be a boolean"})
+        camera = (body or {}).get("camera")
         try:
+            if camera is not None:
+                service.select(_valid_camera(camera))
             return service.lease(lease_id, resume=resume)
+        except PreviewRefused as exc:
+            raise HTTPException(status_code=exc.status,
+                                detail={"reason": exc.reason, "message": exc.detail})
+
+    @app.post(prefix + "/select", dependencies=[Depends(require_auth)])
+    async def preview_select(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        camera = _valid_camera(body.get("camera") if isinstance(body, dict) else None)
+        try:
+            return service.select(camera)
         except PreviewRefused as exc:
             raise HTTPException(status_code=exc.status,
                                 detail={"reason": exc.reason, "message": exc.detail})
