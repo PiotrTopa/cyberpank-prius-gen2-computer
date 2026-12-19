@@ -68,6 +68,7 @@ def _install_stubs():
     machine.Pin = FakePin
     machine.PWM = FakePWM
     machine.I2C = machine.SoftI2C = object
+    machine.ADC = object
     machine.freq = lambda *a: None
     machine.reset_cause = lambda: 3
     machine.reset = lambda: None
@@ -328,7 +329,7 @@ def _cmd(fw, payload, cfg):
 
 class TestCommandSurface:
     def test_version_bumped(self, fw):
-        assert fw.main.VERSION == "2.4.3"
+        assert fw.main.VERSION == "2.4.4"
         assert fw.main.I2C_FREQ == 100000  # PCF8574 is a 100 kHz part
 
     def test_relay_command_sets_load_channels(self, fw, pm):
@@ -443,14 +444,22 @@ class TestButtons:
         FakePin.log.clear()
         with Recorder(fw):
             assert pm.pm.btn1.press(300, "test") is True
-        assert FakePin.log == [(27, FakePin.OUT, 0), (27, FakePin.IN, None)]
+        # fw 2.4.4 also touches the pin for the ADC read-out (always released
+        # again): exactly one drive, only this pin, left released.
+        assert [e for e in FakePin.log if e[1] == FakePin.OUT] == [(27, FakePin.OUT, 0)]
+        assert {e[0] for e in FakePin.log} == {27}
+        assert FakePin.log[-1] == (27, FakePin.IN, None)
 
     def test_secondary_button_press(self, fw, pm):
         FakePin.log.clear()
         with Recorder(fw) as rec:
             _cmd(fw, {"a": "button", "poco": 2, "ms": 2000}, pm.cfg)
             pm.pm.tick(None)
-        assert FakePin.log == [(26, FakePin.OUT, 0), (26, FakePin.IN, None)]
+        # fw 2.4.4 also touches the pin for the ADC read-out (always released
+        # again): exactly one drive, only this pin, left released.
+        assert [e for e in FakePin.log if e[1] == FakePin.OUT] == [(26, FakePin.OUT, 0)]
+        assert {e[0] for e in FakePin.log} == {26}
+        assert FakePin.log[-1] == (26, FakePin.IN, None)
         assert not any(l.get("msg") == "ERROR" for l in rec.lines)
         assert any(l.get("ack") == "button" for l in rec.lines)
 

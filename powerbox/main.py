@@ -23,6 +23,8 @@ Inbound commands from the computer (device 0):
     {"id": 0, "d": {"a": "wake", "poco": 1}}        leave sleep / re-arm ladder
     {"id": 0, "d": {"a": "button", "poco": 1, "ms": 6000}}  pulse the button
             (poco 2 = the secondary POCO button on GP26, fw >= 2.4.3)
+            fw >= 2.4.4 measures the released line: "bv" in the btn event,
+            PMEVENT ev "btn_rel" (recovery) and ev "btnv" (level changes)
     {"id": 0, "d": {"a": "hb", "n": 0-255}}         main POCO heartbeat
     {"id": 0, "d": {"a": "p2", "alive": true|false}} host-reported secondary
             POCO liveness (the secondary is not on our USB; the main POCO
@@ -157,13 +159,13 @@ import time
 import select
 
 import machine
-from machine import I2C, SoftI2C, Pin
+from machine import I2C, SoftI2C, Pin, ADC
 from ina219 import INA219
 import pcf8574                      # PCF8574 driver + RelayBoard (pin map, NC, read-back)
 
 # ─── Configuration ────────────────────────────────────────────────────────────
 
-VERSION = "2.4.3"
+VERSION = "2.4.4"
 
 # Device role — reported in the unified identify ("whoami") response and the
 # ready banner so the computer can discover which USB-CDC port is the powerbox
@@ -1150,6 +1152,76 @@ def btn_drive(pin_no):
     Pin(pin_no, Pin.OUT, value=1 if POCO_BTN_ACTIVE_HIGH else 0)
 
 
+# GPIO -> ADC channel for the button pins that can be measured (fw >= 2.4.4).
+_BTN_ADC = {26: 0, 27: 1, 28: 2}
+BTN_V_STEP = 0.15             # report a released-line change of at least this (V)
+BTN_V_MIN_GAP_MS = 1000       # ... at most this often
+
+
+def btn_read_v(pin_no, n=8):
+    """Voltage on a RELEASED button line: (mean V, peak-to-peak V) or None.
+
+    The phone's PMIC pulls its power-key line up (about 1.8 V) whenever the
+    PMIC itself has supply, so this tells "phone board powered, key idle"
+    from "no supply / line dead" and from a floating wire (large spread).
+    Only for the direct open-drain drive; the pin is switched to the ADC for
+    the samples (high impedance, same as released) and put back to released.
+    Never call it while the line is being pressed.
+    """
+    if POCO_BTN_ACTIVE_HIGH or pin_no not in _BTN_ADC:
+        return None
+    try:
+        adc = ADC(Pin(pin_no))
+        lo = 65535
+        hi = 0
+        tot = 0
+        for _ in range(n):
+            r = adc.read_u16()
+            tot += r
+            if r < lo:
+                lo = r
+            if r > hi:
+                hi = r
+        k = 3.3 / 65535
+        return round(tot / n * k, 3), round((hi - lo) * k, 3)
+    except Exception:
+        return None
+    finally:
+        btn_release(pin_no)
+
+
+_btn_v_last = {}
+_btn_v_ms = 0
+
+
+def btn_v_report(force=False):
+    """Live PMEVENT (ev "btnv", not kept in the ring) with both released
+    button-line voltages, sent when one moved by BTN_V_STEP or on ``force``."""
+    global _btn_v_ms
+    now = time.ticks_ms()
+    if not force and time.ticks_diff(now, _btn_v_ms) < BTN_V_MIN_GAP_MS:
+        return
+    out = {}
+    moved = force
+    for poco, pin_no in ((1, POCO1_BTN_PIN), (2, POCO2_BTN_PIN)):
+        if pin_no is None:
+            continue
+        r = btn_read_v(pin_no)
+        if r is None:
+            continue
+        out["b%d" % poco] = r[0]
+        out["b%d_pp" % poco] = r[1]
+        prev = _btn_v_last.get(poco)
+        if prev is None or abs(r[0] - prev) >= BTN_V_STEP:
+            moved = True
+    if out and moved:
+        for poco in (1, 2):
+            if "b%d" % poco in out:
+                _btn_v_last[poco] = out["b%d" % poco]
+        _btn_v_ms = now
+        tx(ID_SYSTEM, dict(out, msg="PMEVENT", ev="btnv", t_ms=now))
+
+
 def release_all_buttons():
     for pin_no in (POCO1_BTN_PIN, POCO2_BTN_PIN):
         if pin_no is not None:
@@ -1178,6 +1250,9 @@ class Button:
         if self.pin_no is None:
             tx_error("POCO%d_NC" % self.poco, "button not connected")
             return False
+        before = btn_read_v(self.pin_no)
+        if before is not None:
+            ctx = dict(ctx, bv=before[0], bpp=before[1])
         log_event("btn", poco=self.poco, ms=ms, why=reason, **ctx)
         tx(ID_SYSTEM, {"msg": "POCO_BTN", "poco": self.poco, "ms": ms, "why": reason})
         set_led(*LED_PRESS)                   # RED = pressing NOW
@@ -1186,6 +1261,18 @@ class Button:
             wdt_sleep_ms(ms)                  # feeds the WDT during the hold
         finally:
             btn_release(self.pin_no)          # never left pressed on an exception
+        # Released-line recovery right after the hold: ~0, 5, 50, 500 ms.
+        rec = []
+        for gap in (0, 5, 45, 450):
+            if gap:
+                wdt_sleep_ms(gap)
+            r = btn_read_v(self.pin_no, 4)
+            if r is not None:
+                rec.append(r[0])
+        if rec:
+            tx(ID_SYSTEM, {"msg": "PMEVENT", "ev": "btn_rel", "poco": self.poco,
+                           "ms": ms, "bv": before[0] if before else None,
+                           "rec": rec, "t_ms": time.ticks_ms()})
         set_led(0, 0, 0)
         self.last_press_ms = time.ticks_ms()
         return True
@@ -2120,6 +2207,7 @@ def main():
             # Power management: heartbeat TX, under-voltage backstop, POCO
             # wake ladder, ACC-following secondary, shutdown->sleep.
             _pm.tick(volt)
+            btn_v_report()
 
             error_streak = 0
             # Inter-telemetry wait; runs the 5 ms relay read-back.

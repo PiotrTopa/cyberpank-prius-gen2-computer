@@ -6,7 +6,7 @@ wakes the POCO F1 through the phone's power button, switches the loads on an
 senses ACC, and hosts the BEAN body-bus receiver and the guarded BEAN
 transmitter. It talks NDJSON over USB-CDC to the backend on the POCO.
 
-Firmware in this directory: **2.4.3** (`VERSION` in `main.py`). On the car: **2.4.2** (`ver` in the
+Firmware in this directory: **2.4.4** (`VERSION` in `main.py`). On the car: **2.4.2** (`ver` in the
 2026-11-17 trip logs). Confirm with `ver` from `POWERBOX_READY` / IDENT.
 
 | File | Role |
@@ -787,6 +787,7 @@ Preconditions: fw 2.4.0 flashed (`status` answers), receiver healthy
 | 2.4.1 | full BEAN batches sent at once (no standing backlog); wrap-safe ticks (no OverflowError after a > 537 s bus sleep, frame `t_ms` on the `ticks_ms` base, `idle_ms`/`age_ms`/`up` do not stick or wrap, dead-phone/boot-grace/TX-arm stamps cannot wrap after 6.2 days); `exn` counter |
 | 2.4.2 | BEAN receiver keeps up with IG on again: decoder cost per word ~halved (attribute table no longer full, `const()`, native inline data path); 2.4.1 lost 7–9 % of frames with IG on |
 | 2.4.3 | secondary POCO power button on GP26 (`button`/`wake` with `poco:2`), released in `boot.py` |
+| 2.4.4 | released button-line voltage via the ADC (GP27 = ADC1, GP26 = ADC0): `bv`/`bpp` in the `btn` event, live `PMEVENT` `btn_rel` (0/5/50/500 ms after release) and `btnv` (a line moved ≥ 0.15 V, at most 1/s) |
 
 Tests: `tests/test_powerbox_firmware.py` (firmware on CPython with stubs),
 `tests/test_powerbox_io.py`, `tests/test_port_power.py`, `tests/test_bean_rx.py`
